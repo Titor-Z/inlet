@@ -1,0 +1,19 @@
+[[site]]
+name = "example"
+enabled = true
+
+[site.match]
+host = "localhost"
+path_prefix = "/"
+
+[site.to]
+url = "http://127.0.0.1:3000"
+
+[site.https]
+mode = "off"
+redirect_http = false
+
+[site.options]
+websocket = true
+gzip = "auto"
+forward_headers = true

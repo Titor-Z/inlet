@@ -1,0 +1,37 @@
+version = 1
+
+[service]
+data_dir = "./.inlet-data"
+log = "info"
+
+[ports]
+http = 8080
+https = 8443
+admin = 88
+
+[admin]
+enabled = true
+listen = "0.0.0.0:88"
+allow_first_setup = true
+require_https = false
+trusted_proxies = ["127.0.0.1/32", "::1/128"]
+
+[state]
+db = "./.inlet-data/data/inlet.nodb"
+
+[lets_encrypt]
+enabled = false
+email = ""
+mode = "staging"
+certs_dir = "./.inlet-data/certs"
+accounts_dir = "./.inlet-data/acme"
+renew_before_days = 30
+
+[defaults]
+connect_timeout_secs = 5
+upstream_timeout_secs = 30
+max_body_mb = 10
+websocket = true
+gzip = "auto"
+forward_headers = true
+redirect_http_to_https = false

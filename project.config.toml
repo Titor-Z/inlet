@@ -1,0 +1,11 @@
+# Inlet 工程配置（仅开发/构建/打包使用，不是运行时代理配置）
+[project]
+name = "inlet"
+version = "0.1.0"
+
+[build]
+bin = "inlet"
+target = "native"
+
+[dev]
+config_path = "./inlet.toml"

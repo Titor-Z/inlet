@@ -1,0 +1,28 @@
+# 本地项目核心资产（不上传 GitHub）
+AGENTS.md
+docs/
+CHANGELOG.md
+
+# Rust
+/target
+**/*.rs.bk
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+
+# 本地运行数据
+*.nodb
+.inlet-data/
+/tmp/
+inlet.local.toml
+inlet.test-*.toml
+conf.d/*test*.toml
+
+
+# Added by cargo
+#
+# already existing elements were commented out
+
+#/target

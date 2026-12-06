@@ -1,0 +1,39 @@
+[package]
+name = "inlet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Inlet: 轻量级 Rust 通用反向代理服务器"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+argon2 = "0.5"
+axum = { version = "0.8", features = ["macros", "json"] }
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+cookie = "0.18"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1"] }
+nodblite = { git = "https://github.com/Titor-Z/nosqlite.git", tag = "v0.7.2" }
+rand = "0.8"
+regex = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "io-util", "time", "sync"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+tower-http = { version = "0.6", features = ["trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1", features = ["v4"] }
+instant-acme = "0.8"
+rcgen = "0.13"
+x509-parser = "0.16"
