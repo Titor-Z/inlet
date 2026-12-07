@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { LayoutDashboard, Globe, ShieldCheck, ScrollText, Settings, Sun, Moon, LogOut, Radio } from "lucide-svelte";
+  import { LayoutDashboard, Globe, ShieldCheck, ScrollText, Settings, Users, Sun, Moon, LogOut, Radio } from "lucide-svelte";
   import { session } from "./lib/session.svelte";
   import { router } from "./lib/router.svelte";
   import { theme } from "./lib/theme.svelte";
@@ -10,26 +10,31 @@
   import Certs from "./routes/Certs.svelte";
   import Audits from "./routes/Audits.svelte";
   import SettingsView from "./routes/Settings.svelte";
+  import UsersView from "./routes/Users.svelte";
 
   onMount(() => {
     void session.refresh();
   });
 
-  /** 导航项（顺序即侧边栏顺序）。 */
+  /** 导航项（顺序即侧边栏顺序；adminOnly 项仅管理员可见）。 */
   const nav = [
-    { href: "/", label: "总览", icon: LayoutDashboard },
-    { href: "/sites", label: "站点", icon: Globe },
-    { href: "/certs", label: "证书", icon: ShieldCheck },
-    { href: "/audits", label: "审计", icon: ScrollText },
-    { href: "/settings", label: "设置", icon: Settings },
+    { href: "/", label: "总览", icon: LayoutDashboard, adminOnly: false },
+    { href: "/sites", label: "站点", icon: Globe, adminOnly: false },
+    { href: "/certs", label: "证书", icon: ShieldCheck, adminOnly: false },
+    { href: "/audits", label: "审计", icon: ScrollText, adminOnly: false },
+    { href: "/users", label: "用户", icon: Users, adminOnly: true },
+    { href: "/settings", label: "设置", icon: Settings, adminOnly: false },
   ];
+
+  /** 当前角色可见的导航项。 */
+  const items = $derived(nav.filter((item) => !item.adminOnly || session.user?.role === "admin"));
 
   /** 依据会话状态约束可见路由：未初始化→初始化页；未登录→登录页。 */
   const view = $derived.by(() => {
     if (!session.ready) return "loading";
     if (!session.initialized) return "setup";
     if (!session.user) return "login";
-    const hit = nav.find((n) => n.href === router.path);
+    const hit = items.find((n) => n.href === router.path);
     return hit ? hit.href : "/";
   });
 
@@ -38,7 +43,7 @@
 
   // 认证完成后把 /login、/setup 与未知路径归位到总览。
   $effect(() => {
-    if (session.user && !nav.some((n) => n.href === router.path)) router.replace("/");
+    if (session.user && !items.some((n) => n.href === router.path)) router.replace("/");
   });
 </script>
 
@@ -54,10 +59,10 @@
       <div class="flex h-14 items-center gap-2 px-5">
         <Radio size={18} class="text-[var(--primary)]" />
         <span class="text-base font-semibold tracking-tight">Inlet</span>
-        <span class="badge badge-neutral ml-auto">v0.1</span>
+        <span class="badge badge-neutral ml-auto">v0.3</span>
       </div>
       <nav class="flex-1 py-2">
-        {#each nav as item (item.href)}
+        {#each items as item (item.href)}
           <a href={item.href} class="sidebar-item" class:active={view === item.href}>
             <item.icon size={16} />
             {item.label}
@@ -84,7 +89,7 @@
       </header>
 
       <nav class="flex gap-1 overflow-x-auto border-b border-[var(--line)] bg-[var(--surface)] px-2 py-2 md:hidden">
-        {#each nav as item (item.href)}
+        {#each items as item (item.href)}
           <a
             href={item.href}
             class="flex items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium whitespace-nowrap"
@@ -105,6 +110,8 @@
           <Certs />
         {:else if view === "/audits"}
           <Audits />
+        {:else if view === "/users"}
+          <UsersView />
         {:else if view === "/settings"}
           <SettingsView />
         {:else}

@@ -202,6 +202,96 @@ impl StateStore {
         Ok(out)
     }
 
+    /// 按 ID 获取用户。
+    pub fn get_user(&self, id: &str) -> Result<Option<UserRecord>> {
+        Ok(self.list_users()?.into_iter().find(|u| u.id == id))
+    }
+
+    /// 更新用户：密码/角色/启用状态任选，`None` 表示保持不变。
+    pub fn update_user(
+        &self,
+        id: &str,
+        password: Option<&str>,
+        role: Option<&str>,
+        enabled: Option<bool>,
+    ) -> Result<UserRecord> {
+        let mut user = self
+            .get_user(id)?
+            .ok_or_else(|| anyhow!("用户不存在: {id}"))?;
+        if let Some(pw) = password {
+            user.password_hash = hash_password(pw)?;
+        }
+        if let Some(role) = role {
+            user.role = role.to_string();
+        }
+        if let Some(enabled) = enabled {
+            user.enabled = enabled;
+        }
+        let db = self.db.lock().map_err(|_| anyhow!("状态库锁 poisoned"))?;
+        let filter = nodblite::query::Filter::from_value(&serde_json::json!({ "id": id }))
+            .map_err(|e| anyhow!("构建用户查询失败: {e}"))?;
+        db.delete("users", &filter)
+            .map_err(|e| anyhow!("更新用户失败: {e}"))?;
+        let mut doc = Document::from_value(serde_json::to_value(&user)?)?;
+        db.insert("users", &mut doc)
+            .map_err(|e| anyhow!("更新用户失败: {e}"))?;
+        Ok(user)
+    }
+
+    /// 删除用户记录。
+    pub fn delete_user(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().map_err(|_| anyhow!("状态库锁 poisoned"))?;
+        let filter = nodblite::query::Filter::from_value(&serde_json::json!({ "id": id }))
+            .map_err(|e| anyhow!("构建用户查询失败: {e}"))?;
+        db.delete("users", &filter)
+            .map_err(|e| anyhow!("删除用户失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 统计处于启用状态的管理员数量（用于保护最后一个管理员）。
+    pub fn count_enabled_admins(&self) -> Result<usize> {
+        Ok(self
+            .list_users()?
+            .into_iter()
+            .filter(|u| u.role == "admin" && u.enabled)
+            .count())
+    }
+
+    /// 列出某用户的全部会话（按创建时间倒序）。
+    pub fn list_sessions_for_user(&self, user_id: &str) -> Result<Vec<SessionRecord>> {
+        let db = self.db.lock().map_err(|_| anyhow!("状态库锁 poisoned"))?;
+        let docs = db
+            .find("sessions", &nodblite::query::Filter::match_all())
+            .map_err(|e| anyhow!("读取会话失败: {e}"))?;
+        let mut out = Vec::new();
+        for doc in docs {
+            let s: SessionRecord = serde_json::from_value(serde_json::Value::Object(doc))?;
+            if s.user_id == user_id && !is_expired(&s.expires_at) {
+                out.push(s);
+            }
+        }
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(out)
+    }
+
+    /// 删除某用户全部会话，可通过 `keep_token` 保留当前会话。
+    pub fn delete_sessions_for_user(
+        &self,
+        user_id: &str,
+        keep_token: Option<&str>,
+    ) -> Result<usize> {
+        let sessions = self.list_sessions_for_user(user_id)?;
+        let mut removed = 0;
+        for session in sessions {
+            if keep_token == Some(session.token.as_str()) {
+                continue;
+            }
+            self.delete_session(&session.token)?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
     /// 验证用户名密码，成功返回用户。
     pub fn verify_login(&self, username: &str, password: &str) -> Result<Option<UserRecord>> {
         let Some(user) = self.find_user_by_username(username)? else {
@@ -354,7 +444,7 @@ impl StateStore {
 }
 
 /// 生成密码哈希（argon2id）。
-fn hash_password(password: &str) -> Result<String> {
+pub(crate) fn hash_password(password: &str) -> Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
     let hash = argon2
@@ -365,7 +455,7 @@ fn hash_password(password: &str) -> Result<String> {
 }
 
 /// 校验密码。
-fn verify_password(password: &str, password_hash: &str) -> Result<bool> {
+pub(crate) fn verify_password(password: &str, password_hash: &str) -> Result<bool> {
     let parsed = PasswordHash::new(password_hash).map_err(|e| anyhow!("密码哈希格式错误: {e}"))?;
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
@@ -385,4 +475,108 @@ fn is_expired(value: &str) -> bool {
         return true;
     };
     t < OffsetDateTime::now_utc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 建立临时状态库（进程内唯一文件）。
+    fn temp_store(tag: &str) -> StateStore {
+        let path = std::env::temp_dir().join(format!("inlet-state-{tag}-{}.nodb", Uuid::new_v4()));
+        StateStore::open(path.to_str().expect("路径")).expect("打开状态库")
+    }
+
+    /// 密码哈希可校验且同一密码两次哈希不同（带盐）。
+    #[test]
+    fn hashes_and_verifies_password() {
+        let a = hash_password("secret123").expect("哈希");
+        let b = hash_password("secret123").expect("哈希");
+        assert_ne!(a, b);
+        assert!(verify_password("secret123", &a).expect("校验"));
+        assert!(!verify_password("secret124", &a).expect("校验"));
+    }
+
+    /// 创建/更新/删除用户与唯一性校验。
+    #[test]
+    fn manages_users() {
+        let store = temp_store("users");
+        store.ensure_admin("root", "secret123").expect("初始化");
+        let root = store
+            .find_user_by_username("root")
+            .expect("查询")
+            .expect("存在");
+        assert!(store.insert_user(&root).is_err(), "用户名应唯一");
+
+        let created = UserRecord {
+            id: Uuid::new_v4().to_string(),
+            username: "alice".into(),
+            password_hash: hash_password("alicepass").expect("哈希"),
+            role: "viewer".into(),
+            enabled: true,
+            created_at: now_rfc3339(),
+        };
+        store.insert_user(&created).expect("创建");
+        let updated = store
+            .update_user(&created.id, Some("newpass12"), Some("editor"), Some(false))
+            .expect("更新");
+        assert_eq!(updated.role, "editor");
+        assert!(!updated.enabled);
+        assert!(
+            store
+                .verify_login("alice", "newpass12")
+                .expect("校验")
+                .is_none()
+        );
+        store
+            .update_user(&created.id, None, None, Some(true))
+            .expect("启用");
+        assert!(
+            store
+                .verify_login("alice", "newpass12")
+                .expect("校验")
+                .is_some()
+        );
+        store.delete_user(&created.id).expect("删除");
+        assert!(store.get_user(&created.id).expect("查询").is_none());
+    }
+
+    /// 只统计启用状态的管理员。
+    #[test]
+    fn counts_enabled_admins() {
+        let store = temp_store("admins");
+        store.ensure_admin("root", "secret123").expect("初始化");
+        assert_eq!(store.count_enabled_admins().expect("统计"), 1);
+        let root = store
+            .find_user_by_username("root")
+            .expect("查询")
+            .expect("存在");
+        store
+            .update_user(&root.id, None, None, Some(false))
+            .expect("禁用");
+        assert_eq!(store.count_enabled_admins().expect("统计"), 0);
+    }
+
+    /// 会话可按用户批量失效，且能保留当前会话。
+    #[test]
+    fn invalidates_user_sessions() {
+        let store = temp_store("sessions");
+        store.ensure_admin("root", "secret123").expect("初始化");
+        let root = store
+            .find_user_by_username("root")
+            .expect("查询")
+            .expect("存在");
+        let a = store.create_session(&root, 24).expect("会话");
+        let b = store.create_session(&root, 24).expect("会话");
+        assert_eq!(
+            store.list_sessions_for_user(&root.id).expect("列表").len(),
+            2
+        );
+        let removed = store
+            .delete_sessions_for_user(&root.id, Some(&a.token))
+            .expect("失效");
+        assert_eq!(removed, 1);
+        assert!(store.get_session(&a.token).expect("查询").is_some());
+        assert!(store.get_session(&b.token).expect("查询").is_none());
+    }
 }

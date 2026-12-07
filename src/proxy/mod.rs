@@ -1131,6 +1131,9 @@ mod tests {
                 allow_first_setup: true,
                 require_https: false,
                 trusted_proxies: Vec::new(),
+                login_max_attempts: 5,
+                login_window_secs: 600,
+                login_lock_secs: 900,
             },
             state: StateConfig {
                 db: "./test.nodb".to_string(),

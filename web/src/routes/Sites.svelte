@@ -2,6 +2,7 @@
   import { onMount } from "svelte";
   import { Plus, Pencil, Trash2, X, ChevronDown } from "lucide-svelte";
   import { api, type SiteInput, type SiteSummary, type UpstreamEntry, type CertEntry } from "../lib/api";
+  import { session } from "../lib/session.svelte";
 
   let sites = $state<SiteSummary[]>([]);
   let certs = $state<CertEntry[]>([]);
@@ -20,6 +21,8 @@
   let busy = $state(false);
   let formError = $state<string | null>(null);
   let saved = $state(false);
+  /** 写权限（viewer 只读）。 */
+  const canEdit = $derived(session.user?.role !== "viewer");
 
   /** 空表单。 */
   function blank(): SiteInput {
@@ -178,10 +181,12 @@
         {loaded ? `${sites.length} 个站点` : "加载中"}
         {#if saved}<span class="badge badge-ok ml-2">已生效</span>{/if}
       </div>
-      <button class="btn btn-sm" type="button" onclick={create}>
-        <Plus size={15} />
-        新建站点
-      </button>
+      {#if canEdit}
+        <button class="btn btn-sm" type="button" onclick={create}>
+          <Plus size={15} />
+          新建站点
+        </button>
+      {/if}
     </div>
 
     <div class="card overflow-hidden">
@@ -213,14 +218,16 @@
                 {/if}
               </td>
               <td class="text-right">
-                <div class="inline-flex gap-1">
-                  <button class="btn btn-ghost btn-sm" type="button" onclick={() => edit(site)} title="编辑">
-                    <Pencil size={14} />
-                  </button>
-                  <button class="btn btn-danger btn-sm" type="button" onclick={() => remove(site)} title="删除">
-                    <Trash2 size={14} />
-                  </button>
-                </div>
+                {#if canEdit}
+                  <div class="inline-flex gap-1">
+                    <button class="btn btn-ghost btn-sm" type="button" onclick={() => edit(site)} title="编辑">
+                      <Pencil size={14} />
+                    </button>
+                    <button class="btn btn-danger btn-sm" type="button" onclick={() => remove(site)} title="删除">
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                {/if}
               </td>
             </tr>
           {:else}

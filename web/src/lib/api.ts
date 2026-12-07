@@ -55,8 +55,39 @@ export const api = {
   get: <T>(path: string) => request<T>("GET", path),
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
   put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body),
+  patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),
   del: <T>(path: string) => request<T>("DELETE", path),
 };
+
+/** 面板用户（后端已剔除密码哈希）。 */
+export interface UserEntry {
+  id: string;
+  username: string;
+  role: string;
+  enabled: boolean;
+  created_at: string;
+}
+
+/** 运行设置（端口 + 默认代理行为）。 */
+export interface RuntimeSettings {
+  http_port: number;
+  https_port: number;
+  connect_timeout_secs: number;
+  upstream_timeout_secs: number;
+  max_body_mb: number;
+  gzip: string;
+  websocket: boolean;
+  forward_headers: boolean;
+  listen: { http: string; https: string; admin: string };
+}
+
+/** 当前用户的登录会话。 */
+export interface SessionEntry {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  current: boolean;
+}
 
 /** 上游条目。 */
 export interface UpstreamEntry {

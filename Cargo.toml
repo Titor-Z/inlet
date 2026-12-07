@@ -1,6 +1,6 @@
 [package]
 name = "inlet"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Inlet: 轻量级 Rust 通用反向代理服务器"

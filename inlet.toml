@@ -14,6 +14,9 @@ listen = "0.0.0.0:81"
 allow_first_setup = true
 require_https = false
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
+login_max_attempts = 5
+login_window_secs = 600
+login_lock_secs = 900
 
 [state]
 db = "./.inlet-data/data/inlet.nodb"

@@ -2,10 +2,13 @@
   import { onMount } from "svelte";
   import { Upload, RefreshCw, Trash2, X, Sparkles } from "lucide-svelte";
   import { api, type CertEntry } from "../lib/api";
+  import { session } from "../lib/session.svelte";
 
   let certs = $state<CertEntry[]>([]);
   let error = $state<string | null>(null);
   let loaded = $state(false);
+  /** 写权限（viewer 只读）。 */
+  const canEdit = $derived(session.user?.role !== "viewer");
   let notice = $state<string | null>(null);
 
   /** 上传对话框。 */
@@ -146,16 +149,18 @@
         {loaded ? `${certs.length} 张证书` : "加载中"}
         {#if notice}<span class="badge badge-ok ml-2">{notice}</span>{/if}
       </div>
-      <div class="flex gap-2">
-        <button class="btn btn-ghost btn-sm" type="button" onclick={() => (open = true)}>
-          <Upload size={15} />
-          上传证书
-        </button>
-        <button class="btn btn-sm" type="button" onclick={() => (applyOpen = true)}>
-          <Sparkles size={15} />
-          申请证书
-        </button>
-      </div>
+      {#if canEdit}
+        <div class="flex gap-2">
+          <button class="btn btn-ghost btn-sm" type="button" onclick={() => (open = true)}>
+            <Upload size={15} />
+            上传证书
+          </button>
+          <button class="btn btn-sm" type="button" onclick={() => (applyOpen = true)}>
+            <Sparkles size={15} />
+            申请证书
+          </button>
+        </div>
+      {/if}
     </div>
 
     <div class="card overflow-hidden">
@@ -183,6 +188,7 @@
               <td><span class="badge {daysBadge(cert.days_left)}">{cert.days_left === null ? "未知" : `${cert.days_left} 天`}</span></td>
               <td class="muted">{cert.referenced_by.join(", ") || "-"}</td>
               <td class="text-right">
+                {#if canEdit}
                 <div class="inline-flex gap-1">
                   {#if cert.source === "acme"}
                     <button class="btn btn-ghost btn-sm" type="button" onclick={() => renew(cert)} title="立即续期">
@@ -193,6 +199,7 @@
                     <Trash2 size={14} />
                   </button>
                 </div>
+                {/if}
               </td>
             </tr>
           {:else}

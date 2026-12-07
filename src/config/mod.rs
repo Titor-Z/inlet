@@ -111,6 +111,51 @@ pub struct AdminConfig {
     pub require_https: bool,
     /// 受信代理 CIDR/地址列表（用于信任 X-Forwarded-*）。
     pub trusted_proxies: Vec<String>,
+    /// 登录失败允许次数（滑动窗口内）。
+    #[serde(default = "default_login_max_attempts")]
+    pub login_max_attempts: u32,
+    /// 登录失败计数窗口（秒）。
+    #[serde(default = "default_login_window_secs")]
+    pub login_window_secs: u64,
+    /// 触发上限后的锁定时长（秒）。
+    #[serde(default = "default_login_lock_secs")]
+    pub login_lock_secs: u64,
+}
+
+/// 登录失败默认阈值。
+fn default_login_max_attempts() -> u32 {
+    5
+}
+
+/// 登录失败计数窗口默认值（秒）。
+fn default_login_window_secs() -> u64 {
+    600
+}
+
+/// 锁定时长默认值（秒）。
+fn default_login_lock_secs() -> u64 {
+    900
+}
+
+/// 面板可写的运行设置（端口 + 默认代理行为）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RuntimeSettings {
+    /// HTTP 监听端口。
+    pub http_port: u16,
+    /// HTTPS 监听端口。
+    pub https_port: u16,
+    /// 连接上游超时（秒）。
+    pub connect_timeout_secs: u64,
+    /// 上游响应超时（秒）。
+    pub upstream_timeout_secs: u64,
+    /// 最大请求体（MB，0 表示不限制）。
+    pub max_body_mb: u64,
+    /// gzip 策略：off/on/auto。
+    pub gzip: String,
+    /// 是否默认启用 WebSocket 透传。
+    pub websocket: bool,
+    /// 是否默认透传转发头。
+    pub forward_headers: bool,
 }
 
 /// 状态存储配置。
@@ -345,27 +390,99 @@ impl SiteHeadersConfig {
 pub fn apply_acme_settings(config_path: &Path, settings: &AcmeSettings) -> Result<RuntimeConfig> {
     let original = fs::read_to_string(config_path)
         .with_context(|| format!("读取配置文件失败: {}", config_path.display()))?;
-    // 先做纯文本级校验，避免写入后才发现不合法。
-    let updated = patch_lets_encrypt(&original, settings)?;
+    let updated = patch_section(&original, "[lets_encrypt]", &acme_entries(settings));
+    commit_main_text(config_path, &original, &updated)
+}
+
+/// 面板写入运行设置（端口 + 默认代理行为），同样原子写与回滚。
+pub fn apply_runtime_settings(
+    config_path: &Path,
+    settings: &RuntimeSettings,
+) -> Result<RuntimeConfig> {
+    let original = fs::read_to_string(config_path)
+        .with_context(|| format!("读取配置文件失败: {}", config_path.display()))?;
+    let admin_port = admin_listen_port(&toml::from_str::<MainConfig>(&original)?);
+    validate_runtime_settings(settings, admin_port)?;
+    let ports = [
+        ("http", settings.http_port.to_string()),
+        ("https", settings.https_port.to_string()),
+    ];
+    let defaults = [
+        (
+            "connect_timeout_secs",
+            settings.connect_timeout_secs.to_string(),
+        ),
+        (
+            "upstream_timeout_secs",
+            settings.upstream_timeout_secs.to_string(),
+        ),
+        ("max_body_mb", settings.max_body_mb.to_string()),
+        ("gzip", toml_string(settings.gzip.trim())),
+        ("websocket", settings.websocket.to_string()),
+        ("forward_headers", settings.forward_headers.to_string()),
+    ];
+    let updated = patch_section(&original, "[ports]", &ports);
+    let updated = patch_section(&updated, "[defaults]", &defaults);
+    commit_main_text(config_path, &original, &updated)
+}
+
+/// 取管理面板监听端口（解析失败时返回 None）。
+fn admin_listen_port(main: &MainConfig) -> Option<u16> {
+    main.admin
+        .listen
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse::<u16>().ok())
+}
+
+/// 校验面板运行设置（端口冲突、超时与 gzip 取值）。
+fn validate_runtime_settings(settings: &RuntimeSettings, admin_port: Option<u16>) -> Result<()> {
+    if settings.http_port == 0 || settings.https_port == 0 {
+        return Err(anyhow!("端口必须在 1-65535 之间"));
+    }
+    if settings.http_port == settings.https_port {
+        return Err(anyhow!(
+            "HTTP 与 HTTPS 端口不能相同: {}",
+            settings.http_port
+        ));
+    }
+    if settings.connect_timeout_secs == 0 {
+        return Err(anyhow!("连接超时必须大于 0 秒"));
+    }
+    if settings.upstream_timeout_secs == 0 {
+        return Err(anyhow!("上游超时必须大于 0 秒"));
+    }
+    if settings.max_body_mb > 1024 {
+        return Err(anyhow!("请求体上限不能超过 1024 MB"));
+    }
+    if admin_port == Some(settings.http_port) || admin_port == Some(settings.https_port) {
+        return Err(anyhow!(
+            "端口 {} 已被管理面板占用",
+            admin_port.unwrap_or_default()
+        ));
+    }
+    validate_gzip_mode(settings.gzip.trim()).with_context(|| "gzip 取值不合法")?;
+    Ok(())
+}
+
+/// 原子写入 inlet.toml：备份 → 临时文件 → rename → 加载复核 → 失败回滚。
+fn commit_main_text(config_path: &Path, original: &str, updated: &str) -> Result<RuntimeConfig> {
     let parsed: MainConfig =
-        toml::from_str(&updated).with_context(|| "改写后的 inlet.toml 解析失败")?;
+        toml::from_str(updated).with_context(|| "改写后的 inlet.toml 解析失败")?;
     validate_main(&parsed)?;
 
-    // 备份原文件，便于人工回滚。
     let backup = config_path.with_extension("toml.bak");
-    fs::write(&backup, &original).with_context(|| format!("写入备份失败: {}", backup.display()))?;
+    fs::write(&backup, original).with_context(|| format!("写入备份失败: {}", backup.display()))?;
 
-    // 同目录临时文件 + rename，保证原子替换。
     let tmp = config_path.with_extension("toml.tmp");
-    fs::write(&tmp, &updated).with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;
+    fs::write(&tmp, updated).with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;
     fs::rename(&tmp, config_path)
         .with_context(|| format!("替换配置文件失败: {}", config_path.display()))?;
 
-    // 以正式加载路径复核（含 conf.d），失败则回滚文本。
     match load(config_path) {
         Ok(cfg) => Ok(cfg),
         Err(e) => {
-            let _ = fs::write(config_path, &original);
+            let _ = fs::write(config_path, original);
             Err(e.context("新配置加载失败，已回滚"))
         }
     }
@@ -540,28 +657,22 @@ fn commit_fragments(
     }
 }
 
-/// 在文本层面替换 [lets_encrypt] 段的指定键（保留其余内容与注释）。
-fn patch_lets_encrypt(text: &str, settings: &AcmeSettings) -> Result<String> {
-    let entries = [
-        ("enabled", settings.enabled.to_string()),
-        ("email", toml_string(settings.email.trim())),
-        ("mode", toml_string(&settings.mode)),
-        ("renew_before_days", settings.renew_before_days.to_string()),
-    ];
+/// 在文本层面替换指定配置段的键值（保留其余内容与注释）。
+fn patch_section(text: &str, header: &str, entries: &[(&str, String)]) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut in_section = false;
-    let mut seen = [false; 4];
+    let mut seen = vec![false; entries.len()];
     let mut found_section = false;
 
     for line in text.lines() {
         let trimmed = line.trim();
         let is_header = trimmed.starts_with('[');
-        // 离开 [lets_encrypt] 段前，补齐缺失的键。
+        // 离开目标段前，补齐缺失的键。
         if in_section && is_header {
-            flush_missing(&mut out, &entries, &seen);
+            flush_missing(&mut out, entries, &seen);
             in_section = false;
         }
-        if is_header && trimmed == "[lets_encrypt]" {
+        if is_header && trimmed == header {
             found_section = true;
             in_section = true;
             out.push(line.to_string());
@@ -591,17 +702,27 @@ fn patch_lets_encrypt(text: &str, settings: &AcmeSettings) -> Result<String> {
         out.push(line.to_string());
     }
     if in_section {
-        flush_missing(&mut out, &entries, &seen);
+        flush_missing(&mut out, entries, &seen);
     }
     // 完全没有该段时追加一段。
     if !found_section {
         out.push(String::new());
-        out.push("[lets_encrypt]".to_string());
-        for (key, value) in &entries {
+        out.push(header.to_string());
+        for (key, value) in entries {
             out.push(format!("{key} = {value}"));
         }
     }
-    Ok(out.join("\n") + "\n")
+    out.join("\n") + "\n"
+}
+
+/// 面板写入 ACME 设置的键值集合。
+fn acme_entries(settings: &AcmeSettings) -> Vec<(&'static str, String)> {
+    vec![
+        ("enabled", settings.enabled.to_string()),
+        ("email", toml_string(settings.email.trim())),
+        ("mode", toml_string(&settings.mode)),
+        ("renew_before_days", settings.renew_before_days.to_string()),
+    ]
 }
 
 /// 把尚未出现的键追加到当前段末尾。
@@ -915,6 +1036,10 @@ allow_first_setup = true
 # 对外暴露时建议通过 HTTPS 访问面板（可由 Inlet 站点反代）
 require_https = false
 trusted_proxies = ["127.0.0.1/32", "::1/128"]
+# 登录限速：窗口内失败 N 次后锁定 M 秒（按用户名 + 来源 IP 计数）
+login_max_attempts = 5
+login_window_secs = 600
+login_lock_secs = 900
 
 [state]
 # 唯一数据库（nosqlite/nodblite .nodb）
@@ -1034,6 +1159,53 @@ mod tests {
         );
         assert_eq!(normalize_upstream_url("builtin:default"), "builtin:default");
         assert_eq!(normalize_upstream_url("   "), "");
+    }
+
+    /// 文本改写只替换目标键，保留注释、顺序与其它段。
+    #[test]
+    fn patches_section_in_place() {
+        let text = "[ports]\n# 注释保留\nhttp = 80\nhttps = 443\n\n[defaults]\ngzip = \"auto\"\n";
+        let updated = patch_section(
+            text,
+            "[ports]",
+            &[("http", "8080".to_string()), ("https", "8443".to_string())],
+        );
+        assert!(updated.contains("# 注释保留"));
+        assert!(updated.contains("http = 8080"));
+        assert!(updated.contains("https = 8443"));
+        assert!(updated.contains("[defaults]"));
+        assert!(updated.contains("gzip = \"auto\""));
+    }
+
+    /// 运行设置校验：端口重复/占用与 gzip 取值。
+    #[test]
+    fn rejects_invalid_runtime_settings() {
+        let base = RuntimeSettings {
+            http_port: 80,
+            https_port: 443,
+            connect_timeout_secs: 5,
+            upstream_timeout_secs: 30,
+            max_body_mb: 10,
+            gzip: "auto".into(),
+            websocket: true,
+            forward_headers: true,
+        };
+        assert!(validate_runtime_settings(&base, Some(81)).is_ok());
+        let same = RuntimeSettings {
+            https_port: 80,
+            ..base.clone()
+        };
+        assert!(validate_runtime_settings(&same, None).is_err());
+        let taken = RuntimeSettings {
+            http_port: 81,
+            ..base.clone()
+        };
+        assert!(validate_runtime_settings(&taken, Some(81)).is_err());
+        let bad_gzip = RuntimeSettings {
+            gzip: "sometimes".into(),
+            ..base
+        };
+        assert!(validate_runtime_settings(&bad_gzip, None).is_err());
     }
 
     /// 域名派生名唯一且安全。

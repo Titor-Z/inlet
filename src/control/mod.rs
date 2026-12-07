@@ -1,17 +1,18 @@
 use crate::acme::{AcmeStatus, ChallengeMap, SharedAcmeStatus};
 use crate::config::{
-    AcmeSettings, MatchConfig, RuntimeConfig, SharedConfig, SiteConfig, SiteHttpsConfig,
-    SiteOptionsConfig, UpstreamConfig, UpstreamEntry, apply_acme_settings, cert_covers_domain,
-    delete_site, normalize_upstream_url, site_name_from_host, write_site,
+    AcmeSettings, MatchConfig, RuntimeConfig, RuntimeSettings, SharedConfig, SiteConfig,
+    SiteHttpsConfig, SiteOptionsConfig, UpstreamConfig, UpstreamEntry, apply_acme_settings,
+    apply_runtime_settings, cert_covers_domain, delete_site, normalize_upstream_url,
+    site_name_from_host, write_site,
 };
 use crate::state::CertRecord;
 use crate::tls;
 
-use crate::state::{SessionRecord, StateStore};
+use crate::state::{SessionRecord, StateStore, UserRecord, hash_password};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, Path as AxumPath, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -58,11 +59,33 @@ pub struct AdminState {
     pub cert_resolver: Arc<tls::ReloadableCertResolver>,
 }
 
-/// 登录限速器（简单内存实现）。
+/// 登录限速器（进程内滑动窗口，重启清零）。
 #[derive(Default)]
 pub struct LoginGuard {
-    /// 失败记录：key -> (失败次数, 窗口起点, 锁定截止)。
+    /// 失败记录：key -> (窗口内失败次数, 窗口起点, 锁定截止)。
     records: HashMap<String, (u32, Instant, Option<Instant>)>,
+}
+
+/// 限速策略（来自 `[admin]` 配置）。
+#[derive(Debug, Clone, Copy)]
+pub struct LoginPolicy {
+    /// 窗口内允许的失败次数。
+    max_attempts: u32,
+    /// 计数窗口。
+    window: Duration,
+    /// 触发上限后的锁定时长。
+    lock: Duration,
+}
+
+impl LoginPolicy {
+    /// 从运行配置构造。
+    fn from_config(cfg: &RuntimeConfig) -> Self {
+        Self {
+            max_attempts: cfg.main.admin.login_max_attempts.max(1),
+            window: Duration::from_secs(cfg.main.admin.login_window_secs.max(1)),
+            lock: Duration::from_secs(cfg.main.admin.login_lock_secs.max(1)),
+        }
+    }
 }
 
 /// 登录请求体。
@@ -81,6 +104,37 @@ pub struct SetupForm {
     pub username: String,
     /// 密码。
     pub password: String,
+}
+
+/// 新建用户请求体。
+#[derive(Debug, Deserialize)]
+pub struct UserCreateForm {
+    /// 用户名。
+    pub username: String,
+    /// 初始密码（至少 8 位）。
+    pub password: String,
+    /// 角色（admin/editor/viewer，缺省 viewer）。
+    pub role: Option<String>,
+}
+
+/// 修改用户请求体（字段留空表示不改）。
+#[derive(Debug, Deserialize)]
+pub struct UserPatchForm {
+    /// 新密码。
+    pub password: Option<String>,
+    /// 新角色。
+    pub role: Option<String>,
+    /// 启用/禁用。
+    pub enabled: Option<bool>,
+}
+
+/// 修改自己的密码请求体。
+#[derive(Debug, Deserialize)]
+pub struct PasswordForm {
+    /// 当前密码。
+    pub current: String,
+    /// 新密码。
+    pub new: String,
 }
 
 /// 站点写入请求体（面板表单的扁平结构）。
@@ -152,6 +206,15 @@ fn fail(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "ok": false, "message": message }))).into_response()
 }
 
+/// 429 响应（带 Retry-After，便于客户端按秒重试）。
+fn too_many(retry_after: u64, message: &str) -> Response {
+    let mut resp = fail(StatusCode::TOO_MANY_REQUESTS, message);
+    if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    resp
+}
+
 /// 创建管理面板路由（仅 API + 内嵌 SPA 静态资源）。
 pub fn router(
     cfg: SharedConfig,
@@ -177,18 +240,26 @@ pub fn router(
         .route("/auth/login", post(login))
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(auth_me))
+        .route("/auth/password", post(change_password))
+        .route("/auth/sessions", get(api_my_sessions))
+        .route("/auth/logout-all", post(logout_all))
         .route("/status", get(api_status))
         .route("/sites", get(api_sites).post(create_site))
         .route(
             "/sites/{name}",
             get(api_site_detail).put(update_site).delete(remove_site),
         )
-        .route("/users", get(api_users))
+        .route("/users", get(api_users).post(create_user))
+        .route(
+            "/users/{id}",
+            axum::routing::patch(update_user).delete(delete_user),
+        )
         .route("/audits", get(api_audits))
         .route("/certs", get(api_certs).post(import_cert))
         .route("/certs/apply", post(apply_cert))
         .route("/certs/{name}", axum::routing::delete(remove_cert))
         .route("/certs/{name}/renew", post(renew_cert))
+        .route("/settings", get(api_settings).post(save_settings))
         .route("/settings/acme", post(save_acme_settings))
         .with_state(state);
     Router::new().nest("/api", api).fallback(assets::serve)
@@ -330,7 +401,7 @@ async fn create_site(
     headers: HeaderMap,
     Json(form): Json<SiteInput>,
 ) -> Response {
-    let session = match require_admin(&state, &headers) {
+    let session = match require_role(&state, &headers, Role::Editor) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -372,7 +443,7 @@ async fn update_site(
     headers: HeaderMap,
     Json(form): Json<SiteInput>,
 ) -> Response {
-    let session = match require_admin(&state, &headers) {
+    let session = match require_role(&state, &headers, Role::Editor) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -413,7 +484,7 @@ async fn remove_site(
     AxumPath(name): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let session = match require_admin(&state, &headers) {
+    let session = match require_role(&state, &headers, Role::Editor) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -525,7 +596,7 @@ async fn import_cert(
     headers: HeaderMap,
     Json(form): Json<CertImportForm>,
 ) -> Response {
-    let session = match require_admin(&state, &headers) {
+    let session = match require_role(&state, &headers, Role::Editor) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -589,7 +660,7 @@ async fn remove_cert(
     AxumPath(name): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let session = match require_admin(&state, &headers) {
+    let session = match require_role(&state, &headers, Role::Editor) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -622,7 +693,7 @@ async fn renew_cert(
     AxumPath(name): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
-    let session = match require_admin(&state, &headers) {
+    let session = match require_role(&state, &headers, Role::Editor) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -684,7 +755,7 @@ async fn apply_cert(
     headers: HeaderMap,
     Json(form): Json<ApplyCertForm>,
 ) -> Response {
-    let session = match require_admin(&state, &headers) {
+    let session = match require_role(&state, &headers, Role::Editor) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -827,28 +898,45 @@ async fn login(
         }
     }
 
-    // 简单登录限速/锁定（按来源 IP 计数）。
-    let ip = peer.ip().to_string();
-    if let Err(msg) = state.login_guard.lock().unwrap().check_and_touch(&ip) {
-        let _ = state
-            .store
-            .audit(&form.username, "auth.login.blocked", &msg);
-        return fail(StatusCode::TOO_MANY_REQUESTS, &msg);
+    // 登录限速：按「用户名 + 来源 IP」统计，阈值来自 [admin] 配置。
+    let policy = LoginPolicy::from_config(&state.cfg.get());
+    let key = format!("{}|{}", form.username.trim().to_lowercase(), peer.ip());
+    if let Err(retry_after) = state
+        .login_guard
+        .lock()
+        .unwrap()
+        .check_and_touch(&key, &policy)
+    {
+        let msg = format!("登录尝试过于频繁，请在 {retry_after} 秒后重试");
+        let _ = state.store.audit(&form.username, "auth.locked", &msg);
+        return too_many(retry_after, &msg);
     }
 
     let user = match state.store.verify_login(&form.username, &form.password) {
         Ok(Some(u)) => u,
         Ok(None) => {
-            state.login_guard.lock().unwrap().record_failure(&ip);
+            let locked = state
+                .login_guard
+                .lock()
+                .unwrap()
+                .record_failure(&key, &policy);
             let _ = state
                 .store
                 .audit(&form.username, "auth.login.failed", "用户名或密码错误");
+            if locked {
+                let secs = policy.lock.as_secs();
+                let _ = state.store.audit(
+                    &form.username,
+                    "auth.locked",
+                    &format!("连续失败达到上限，锁定 {secs} 秒"),
+                );
+            }
             return fail(StatusCode::UNAUTHORIZED, "用户名或密码错误");
         }
         Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("登录失败: {e}")),
     };
 
-    state.login_guard.lock().unwrap().clear(&ip);
+    state.login_guard.lock().unwrap().clear(&key);
     let session = match state.store.create_session(&user, 24) {
         Ok(s) => s,
         Err(e) => {
@@ -961,6 +1049,392 @@ async fn api_users(State(state): State<AdminState>, headers: HeaderMap) -> Respo
             &format!("读取用户失败: {e}"),
         ),
     }
+}
+
+/// 用户对外视图（剔除密码哈希）。
+fn user_view(user: &UserRecord) -> Value {
+    json!({
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+        "enabled": user.enabled,
+        "created_at": user.created_at,
+    })
+}
+
+/// 新建用户（需管理员）。
+async fn create_user(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(form): Json<UserCreateForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let username = form.username.trim();
+    if username.is_empty() || username.len() > 64 {
+        return fail(StatusCode::BAD_REQUEST, "用户名长度需在 1-64 之间");
+    }
+    if form.password.len() < 8 {
+        return fail(StatusCode::BAD_REQUEST, "密码至少 8 位");
+    }
+    let role = match form.role.as_deref().map(Role::parse) {
+        None => Role::Viewer,
+        Some(Some(role)) => role,
+        Some(None) => return fail(StatusCode::BAD_REQUEST, "角色只能是 admin/editor/viewer"),
+    };
+    let password_hash = match hash_password(&form.password) {
+        Ok(hash) => hash,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    };
+    let user = UserRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        username: username.to_string(),
+        password_hash,
+        role: role.as_str().to_string(),
+        enabled: true,
+        created_at: time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+    };
+    match state.store.insert_user(&user) {
+        Ok(()) => {
+            let _ = state.store.audit(
+                &session.username,
+                "user.create",
+                &format!("创建用户 {} 角色 {}", user.username, user.role),
+            );
+            ok_body(json!({ "user": user_view(&user) }))
+        }
+        Err(e) => fail(StatusCode::CONFLICT, &format!("{e:#}")),
+    }
+}
+
+/// 修改用户：密码/角色/启停；禁止自我修改与移除最后一个管理员。
+async fn update_user(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(form): Json<UserPatchForm>,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let Some(target) = state.store.get_user(&id).unwrap_or(None) else {
+        return fail(StatusCode::NOT_FOUND, "用户不存在");
+    };
+    if target.id == session.user_id {
+        return fail(
+            StatusCode::CONFLICT,
+            "不能通过用户管理修改自己，请使用「我的帐号」",
+        );
+    }
+    let role = match form.role.as_deref().map(Role::parse) {
+        None => None,
+        Some(Some(role)) => Some(role),
+        Some(None) => return fail(StatusCode::BAD_REQUEST, "角色只能是 admin/editor/viewer"),
+    };
+    // 降级或禁用会减少可用管理员数量，必须保留至少一个。
+    let loses_admin = target.role == Role::Admin.as_str()
+        && target.enabled
+        && (role.is_some_and(|r| r != Role::Admin) || form.enabled == Some(false));
+    if loses_admin {
+        match state.store.count_enabled_admins() {
+            Ok(count) if count <= 1 => {
+                return fail(StatusCode::CONFLICT, "必须保留至少一个启用的管理员");
+            }
+            Ok(_) => {}
+            Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        }
+    }
+    if let Some(password) = &form.password {
+        if password.len() < 8 {
+            return fail(StatusCode::BAD_REQUEST, "密码至少 8 位");
+        }
+    }
+    // 会话里冗余了角色，角色/密码/启停变化都必须让旧会话失效。
+    let invalidate = form.password.is_some() || role.is_some() || form.enabled.is_some();
+    match state.store.update_user(
+        &id,
+        form.password.as_deref(),
+        role.map(Role::as_str),
+        form.enabled,
+    ) {
+        Ok(updated) => {
+            if invalidate {
+                let _ = state.store.delete_sessions_for_user(&updated.id, None);
+            }
+            let _ = state.store.audit(
+                &session.username,
+                "user.update",
+                &format!(
+                    "更新用户 {} role={:?} enabled={:?} password={}",
+                    updated.username,
+                    role.map(Role::as_str),
+                    form.enabled,
+                    if form.password.is_some() {
+                        "changed"
+                    } else {
+                        "unchanged"
+                    }
+                ),
+            );
+            ok_body(json!({ "user": user_view(&updated) }))
+        }
+        Err(e) => fail(StatusCode::BAD_REQUEST, &format!("{e:#}")),
+    }
+}
+
+/// 删除用户（禁止删除自己与最后一个管理员）。
+async fn delete_user(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let Some(target) = state.store.get_user(&id).unwrap_or(None) else {
+        return fail(StatusCode::NOT_FOUND, "用户不存在");
+    };
+    if target.id == session.user_id {
+        return fail(StatusCode::CONFLICT, "不能删除自己");
+    }
+    if target.role == Role::Admin.as_str() && target.enabled {
+        match state.store.count_enabled_admins() {
+            Ok(count) if count <= 1 => {
+                return fail(StatusCode::CONFLICT, "必须保留至少一个启用的管理员");
+            }
+            Ok(_) => {}
+            Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+        }
+    }
+    let _ = state.store.delete_sessions_for_user(&target.id, None);
+    match state.store.delete_user(&target.id) {
+        Ok(()) => {
+            let _ = state.store.audit(
+                &session.username,
+                "user.delete",
+                &format!("删除用户 {}", target.username),
+            );
+            ok_body(json!({ "deleted": target.username }))
+        }
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+}
+
+/// 修改自己的密码：校验旧密码，失效其它会话，轮换当前会话。
+async fn change_password(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(form): Json<PasswordForm>,
+) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    match state.store.verify_login(&session.username, &form.current) {
+        Ok(Some(_)) => {}
+        Ok(None) => return fail(StatusCode::UNAUTHORIZED, "当前密码不正确"),
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    }
+    if form.new.len() < 8 {
+        return fail(StatusCode::BAD_REQUEST, "新密码至少 8 位");
+    }
+    if form.new == form.current {
+        return fail(StatusCode::BAD_REQUEST, "新密码不能与当前密码相同");
+    }
+    let user = match state
+        .store
+        .update_user(&session.user_id, Some(&form.new), None, None)
+    {
+        Ok(user) => user,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    };
+    // 保留当前会话，其余全部失效。
+    let _ = state
+        .store
+        .delete_sessions_for_user(&user.id, Some(&session.token));
+    // 轮换当前会话 token，旧 token 立即作废。
+    let _ = state.store.delete_session(&session.token);
+    let fresh = match state.store.create_session(&user, 24) {
+        Ok(s) => s,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    };
+    let _ = state.store.audit(
+        &user.username,
+        "user.password",
+        "修改自己的密码，其它会话已失效",
+    );
+    let mut resp = ok_body(json!({
+        "user": { "username": user.username, "role": user.role, "csrf": fresh.csrf }
+    }));
+    attach_session_cookie(&state, &mut resp, &fresh.token);
+    resp
+}
+
+/// 退出所有设备。
+async fn logout_all(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let removed = state
+        .store
+        .delete_sessions_for_user(&session.user_id, None)
+        .unwrap_or(0);
+    let _ = state.store.audit(
+        &session.username,
+        "auth.logout_all",
+        &format!("退出所有设备，失效会话 {removed} 个"),
+    );
+    let mut resp = ok_body(json!({ "removed": removed }));
+    attach_session_cookie(&state, &mut resp, "");
+    resp
+}
+
+/// 当前用户的会话列表（token 打码）。
+async fn api_my_sessions(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    let session = match require_auth(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let sessions = match state.store.list_sessions_for_user(&session.user_id) {
+        Ok(list) => list,
+        Err(e) => return fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e:#}")),
+    };
+    let items: Vec<Value> = sessions
+        .iter()
+        .map(|s| {
+            let tail = s.token.len().saturating_sub(6);
+            json!({
+                "id": format!("…{}", &s.token[tail..]),
+                "created_at": s.created_at,
+                "expires_at": s.expires_at,
+                "current": s.token == session.token,
+            })
+        })
+        .collect();
+    ok_body(json!({ "sessions": items }))
+}
+
+/// 写入会话 Cookie（`token` 为空表示清除）。
+fn attach_session_cookie(state: &AdminState, resp: &mut Response, token: &str) {
+    let mut cookie = Cookie::new("inlet_session", token.to_string());
+    cookie.set_path("/");
+    cookie.set_http_only(true);
+    cookie.set_same_site(SameSite::Lax);
+    match token.is_empty() {
+        true => cookie.set_max_age(cookie::time::Duration::seconds(0)),
+        false => {
+            if state.cfg.get().main.admin.require_https {
+                cookie.set_secure(true);
+            }
+        }
+    }
+    if let Ok(value) = HeaderValue::from_str(&cookie.to_string()) {
+        resp.headers_mut().insert(header::SET_COOKIE, value);
+    }
+}
+
+/// 读取运行设置（端口 + 默认代理行为）。
+async fn api_settings(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let cfg = state.cfg.get();
+    ok_body(json!({
+        "settings": runtime_settings_view(&cfg, &state.bound),
+    }))
+}
+
+/// 保存运行设置（defaults 立即生效，端口改动需重启）。
+async fn save_settings(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(settings): Json<RuntimeSettings>,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let before = state.cfg.get();
+    let ports_changed = before.main.ports.http != settings.http_port
+        || before.main.ports.https != settings.https_port;
+    match apply_runtime_settings(&state.config_path, &settings) {
+        Ok(cfg) => {
+            state.cfg.replace(cfg.clone());
+            let _ = state.store.audit(
+                &session.username,
+                "settings.update",
+                &format!(
+                    "http={} https={} connect_timeout={}s upstream_timeout={}s max_body={}MB gzip={} websocket={} forward_headers={}",
+                    settings.http_port,
+                    settings.https_port,
+                    settings.connect_timeout_secs,
+                    settings.upstream_timeout_secs,
+                    settings.max_body_mb,
+                    settings.gzip,
+                    settings.websocket,
+                    settings.forward_headers
+                ),
+            );
+            if ports_changed {
+                let _ = state.store.audit(
+                    &session.username,
+                    "settings.restart_required",
+                    "端口已变更，需重启进程后生效",
+                );
+            }
+            ok_body(json!({
+                "settings": runtime_settings_view(&cfg, &state.bound),
+                "restart_required": ports_changed,
+            }))
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = state
+                .store
+                .audit(&session.username, "settings.update.invalid", &msg);
+            fail(StatusCode::BAD_REQUEST, &msg)
+        }
+    }
+}
+
+/// 运行设置的展示视图。
+fn runtime_settings_view(cfg: &RuntimeConfig, bound: &BoundAddrs) -> Value {
+    json!({
+        "http_port": cfg.main.ports.http,
+        "https_port": cfg.main.ports.https,
+        "connect_timeout_secs": cfg.main.defaults.connect_timeout_secs,
+        "upstream_timeout_secs": cfg.main.defaults.upstream_timeout_secs,
+        "max_body_mb": cfg.main.defaults.max_body_mb,
+        "gzip": cfg.main.defaults.gzip,
+        "websocket": cfg.main.defaults.websocket,
+        "forward_headers": cfg.main.defaults.forward_headers,
+        "listen": { "http": bound.http, "https": bound.https, "admin": bound.admin },
+    })
 }
 
 /// 审计分页查询参数。
@@ -1157,6 +1631,53 @@ fn require_auth(state: &AdminState, headers: &HeaderMap) -> Result<SessionRecord
     Ok(session)
 }
 
+/// 面板角色（权限由低到高）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Role {
+    /// 只读。
+    Viewer,
+    /// 可管理站点与证书。
+    Editor,
+    /// 全部权限。
+    Admin,
+}
+
+impl Role {
+    /// 解析角色字符串；非法值返回 None。
+    pub fn parse(value: &str) -> Option<Role> {
+        match value.trim() {
+            "admin" => Some(Role::Admin),
+            "editor" => Some(Role::Editor),
+            "viewer" => Some(Role::Viewer),
+            _ => None,
+        }
+    }
+
+    /// 角色字符串（写入 .nodb 与审计）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Admin => "admin",
+            Role::Editor => "editor",
+            Role::Viewer => "viewer",
+        }
+    }
+}
+
+/// 校验当前会话是否达到指定角色。
+fn require_role(
+    state: &AdminState,
+    headers: &HeaderMap,
+    min: Role,
+) -> Result<SessionRecord, Response> {
+    let session = require_auth(state, headers)?;
+    let actual = Role::parse(&session.role).unwrap_or(Role::Viewer);
+    if actual >= min {
+        Ok(session)
+    } else {
+        Err(fail(StatusCode::FORBIDDEN, "权限不足"))
+    }
+}
+
 /// 校验管理员权限（RBAC）。
 fn require_admin(state: &AdminState, headers: &HeaderMap) -> Result<SessionRecord, Response> {
     let session = require_auth(state, headers)?;
@@ -1185,8 +1706,8 @@ fn current_user(state: &AdminState, headers: &HeaderMap) -> Option<SessionRecord
 }
 
 impl LoginGuard {
-    /// 检查是否允许登录尝试。
-    fn check_and_touch(&mut self, key: &str) -> Result<(), String> {
+    /// 检查是否允许登录尝试；被锁定时返回剩余秒数。
+    fn check_and_touch(&mut self, key: &str, policy: &LoginPolicy) -> Result<(), u64> {
         let now = Instant::now();
         let entry = self
             .records
@@ -1194,35 +1715,75 @@ impl LoginGuard {
             .or_insert((0, now, None));
         if let Some(until) = entry.2 {
             if until > now {
-                return Err("登录失败次数过多，请稍后再试".to_string());
+                return Err(until.duration_since(now).as_secs().max(1));
             }
             *entry = (0, now, None);
         }
-        if now.duration_since(entry.1) > Duration::from_secs(60) {
+        if now.duration_since(entry.1) > policy.window {
             *entry = (0, now, None);
         }
         Ok(())
     }
 
-    /// 记录一次失败。
-    fn record_failure(&mut self, key: &str) {
+    /// 记录一次失败；达到上限时开始锁定并返回 true。
+    fn record_failure(&mut self, key: &str, policy: &LoginPolicy) -> bool {
         let now = Instant::now();
         let entry = self
             .records
             .entry(key.to_string())
             .or_insert((0, now, None));
-        if now.duration_since(entry.1) > Duration::from_secs(60) {
+        if now.duration_since(entry.1) > policy.window {
             *entry = (0, now, None);
         }
         entry.0 += 1;
-        // v0.1 固定阈值：5 次失败锁定 15 分钟。
-        if entry.0 >= 5 {
-            entry.2 = Some(now + Duration::from_secs(15 * 60));
+        if entry.0 >= policy.max_attempts {
+            entry.2 = Some(now + policy.lock);
+            return true;
         }
+        false
     }
 
     /// 登录成功后清理记录。
     fn clear(&mut self, key: &str) {
         self.records.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 角色解析与权限排序。
+    #[test]
+    fn parses_roles_by_rank() {
+        assert_eq!(Role::parse("admin"), Some(Role::Admin));
+        assert_eq!(Role::parse(" editor "), Some(Role::Editor));
+        assert_eq!(Role::parse("viewer"), Some(Role::Viewer));
+        assert_eq!(Role::parse("root"), None);
+        assert!(Role::Admin > Role::Editor);
+        assert!(Role::Editor > Role::Viewer);
+    }
+
+    /// 失败达到上限后锁定，窗口过期自动复位，成功登录清零。
+    #[test]
+    fn locks_after_failures() {
+        let policy = LoginPolicy {
+            max_attempts: 3,
+            window: Duration::from_secs(600),
+            lock: Duration::from_secs(900),
+        };
+        let mut guard = LoginGuard::default();
+        assert!(guard.check_and_touch("alice|1.1.1.1", &policy).is_ok());
+        assert!(!guard.record_failure("alice|1.1.1.1", &policy));
+        assert!(!guard.record_failure("alice|1.1.1.1", &policy));
+        assert!(guard.record_failure("alice|1.1.1.1", &policy));
+        let retry = guard
+            .check_and_touch("alice|1.1.1.1", &policy)
+            .expect_err("应被锁定");
+        assert!(retry > 0);
+        // 不同用户名/IP 组合互不影响。
+        assert!(guard.check_and_touch("bob|1.1.1.1", &policy).is_ok());
+        guard.clear("alice|1.1.1.1");
+        assert!(guard.check_and_touch("alice|1.1.1.1", &policy).is_ok());
     }
 }
