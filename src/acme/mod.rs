@@ -431,8 +431,11 @@ pub async fn issue_cert(
 
         // 5) 生成私钥 + CSR 并 finalize。
         let key_pair = rcgen::KeyPair::generate().context("生成证书私钥失败")?;
-        let params =
+        let mut params =
             rcgen::CertificateParams::new(vec![domain.to_string()]).context("构建证书参数失败")?;
+        // rcgen 默认 CN 为「rcgen self signed cert」，会让 ACME 校验直接拒绝；
+        // CN 置空，仅以 SAN 声明域名（Let's Encrypt 只认 SAN）。
+        params.distinguished_name = rcgen::DistinguishedName::new();
         let csr = params
             .serialize_request(&key_pair)
             .context("生成 CSR 失败")?;
@@ -679,6 +682,22 @@ fn now_rfc3339() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// CSR 的 CN 必须为空，仅用 SAN 声明域名（否则 ACME 会拒绝）。
+    #[test]
+    fn csr_has_no_common_name() {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["test.example.com".to_string()]).expect("参数");
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let key = rcgen::KeyPair::generate().expect("私钥");
+        let csr = params.serialize_request(&key).expect("生成 CSR");
+        let der = csr.der();
+        let text = String::from_utf8_lossy(der);
+        assert!(!text.contains("rcgen self signed cert"));
+        assert_eq!(params.distinguished_name.iter().count(), 0);
+        // 域名仍须出现在 SAN（rcgen 由 CertificateParams::new 写入）。
+        assert!(text.contains("test.example.com"));
+    }
 
     /// 独立证书命名：域名转义为安全片段。
     #[test]
