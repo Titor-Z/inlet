@@ -1,18 +1,22 @@
-use crate::config::{RuntimeConfig, SiteConfig};
+use crate::config::{RuntimeConfig, SharedConfig, SiteConfig};
 use crate::control;
 use crate::state::StateStore;
 use crate::tls;
-use anyhow::{anyhow, Context, Result};
-use axum::Router;
+mod balancer;
+mod compress;
+
+use anyhow::{Context, Result, anyhow};
+use balancer::Balancer;
 use bytes::Bytes;
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{HeaderName, HeaderValue, HOST};
+use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode, Uri};
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -20,73 +24,122 @@ use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{error, info, warn};
 
+/// 统一的上游请求/响应体类型（便于失败换上游时重建请求）。
+type ProxyBody = BoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+
+/// 将任意 body 装箱为 ProxyBody。
+fn boxed_body<B>(body: B) -> ProxyBody
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Sync + 'static,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    body.map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        .boxed()
+}
+
 /// 共享代理状态。
 #[derive(Clone)]
 struct ProxyState {
-    /// 运行配置。
-    cfg: Arc<RuntimeConfig>,
+    /// 运行配置句柄（面板可热更新）。
+    cfg: SharedConfig,
     /// HTTP 客户端（用于转发到上游）。
-    client: Client<HttpConnector, Incoming>,
+    client: Client<HttpConnector, ProxyBody>,
     /// ACME HTTP-01 challenge 内存存储（token -> key_authorization）。
     acme_challenges: Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>,
+    /// 上游负载均衡与被动健康检查。
+    balancer: Arc<Balancer>,
 }
 
 /// 启动代理服务与管理面板。
-pub async fn run(cfg: RuntimeConfig, store: StateStore) -> Result<()> {
-    let cfg = Arc::new(cfg);
+pub async fn run(
+    cfg: RuntimeConfig,
+    store: StateStore,
+    config_path: std::path::PathBuf,
+) -> Result<()> {
+    let cfg = SharedConfig::new(cfg);
+    let snapshot = cfg.get();
     // 构建上游 HTTP 客户端。
     let mut connector = HttpConnector::new();
-    connector.set_connect_timeout(Some(std::time::Duration::from_secs(cfg.main.defaults.connect_timeout_secs)));
-    let client: Client<HttpConnector, Incoming> = Client::builder(TokioExecutor::new())
+    connector.set_connect_timeout(Some(std::time::Duration::from_secs(
+        snapshot.main.defaults.connect_timeout_secs,
+    )));
+    let client: Client<HttpConnector, ProxyBody> = Client::builder(TokioExecutor::new())
         .http1_preserve_header_case(true)
         .http1_title_case_headers(false)
         .build(connector);
 
-    // 启动管理面板（axum）。
-    if cfg.main.admin.enabled {
-        let admin_cfg = (*cfg).clone();
-        let admin_store = store.clone();
-        let listen: SocketAddr = cfg
+    // ACME 共享资源：challenge 表与面板可见状态。
+    let acme_challenges = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
+    let acme_status = crate::acme::status_handle();
+
+    // 代理端口先绑定：被占用即启动失败，不做静默漂移（漂移会导致域名/证书失效）。
+    let http_listener = bind_port(snapshot.main.ports.http, "HTTP").await?;
+    let http_addr = bound_text(&http_listener);
+    info!("HTTP 监听: {http_addr}");
+
+    let runtime = build_https_runtime(&snapshot, &store).await?;
+    let https_listener = bind_port(snapshot.main.ports.https, "HTTPS").await?;
+    let https_addr = bound_text(&https_listener);
+    info!("HTTPS 监听: {https_addr}");
+
+    let state = ProxyState {
+        cfg: cfg.clone(),
+        client,
+        acme_challenges: acme_challenges.clone(),
+        balancer: Arc::new(Balancer::default()),
+    };
+
+    // 面板"立即续期"请求通道（ACME 循环消费）。
+    let renew_request: crate::acme::SharedRenewRequest = Arc::new(std::sync::Mutex::new(None));
+
+    // 管理面板：端口被占用则启动失败（改 admin.listen 后重启即可）。
+    if snapshot.main.admin.enabled {
+        let listen: SocketAddr = snapshot
             .main
             .admin
             .listen
             .parse()
             .context("解析 admin.listen 失败")?;
+        let listener = TcpListener::bind(listen).await.with_context(|| {
+            format!(
+                "管理面板监听失败: {listen}（端口被占用或权限不足；可用 ss -lntp | grep :{} 检查，或修改 [admin] listen）",
+                listen.port()
+            )
+        })?;
+        let admin_addr = bound_text(&listener);
+        info!("管理面板监听: {admin_addr}");
+        let app = control::router(
+            cfg.clone(),
+            store.clone(),
+            acme_status.clone(),
+            control::BoundAddrs {
+                http: http_addr.clone(),
+                https: https_addr.clone(),
+                admin: admin_addr.clone(),
+            },
+            config_path,
+            acme_challenges.clone(),
+            runtime.cert_resolver.clone(),
+        );
         tokio::spawn(async move {
-            if let Err(e) = run_admin(listen, admin_cfg, admin_store).await {
-                error!("管理面板启动失败: {e:#}");
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            if let Err(e) = axum::serve(listener, service).await {
+                error!("管理面板运行失败: {e:#}");
             }
         });
-        info!("管理面板监听: {}", cfg.main.admin.listen);
     }
 
-    // 启动 HTTP 代理监听（优先 IPv6 双栈，支持公网 IPv6 测试）。
-    let http_listener = bind_dual_stack(cfg.main.ports.http)
-        .await
-        .with_context(|| format!("监听 HTTP 失败: :{}", cfg.main.ports.http))?;
-    info!("HTTP 监听: {}", http_listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| cfg.main.ports.http.to_string()));
-
-    let acme_challenges = Arc::new(std::sync::RwLock::new(std::collections::HashMap::new()));
-    let state = ProxyState {
-        cfg: cfg.clone(),
-        client,
-        acme_challenges: acme_challenges.clone(),
-    };
-
-    // 启动 HTTPS 监听（常驻）。证书可来自 .nodb 真源（manual/acme），ACME 签发后热更新。
-    let runtime = build_https_runtime(&cfg, &store).await?;
-    let https_listener = bind_dual_stack(cfg.main.ports.https)
-        .await
-        .with_context(|| format!("监听 HTTPS 失败: :{}", cfg.main.ports.https))?;
-    info!("HTTPS 监听: {}", https_listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| cfg.main.ports.https.to_string()));
+    // HTTPS 常驻接受循环。
     let https_state = state.clone();
     let tls_acceptor = tokio_rustls::TlsAcceptor::from(runtime.tls_config.clone());
+    let cert_resolver = runtime.cert_resolver.clone();
     tokio::spawn(async move {
         loop {
             match https_listener.accept().await {
                 Ok((stream, peer)) => {
                     let acceptor = tls_acceptor.clone();
                     let st = https_state.clone();
+                    let resolver = cert_resolver.clone();
                     tokio::spawn(async move {
                         match acceptor.accept(stream).await {
                             Ok(tls_stream) => {
@@ -94,7 +147,7 @@ pub async fn run(cfg: RuntimeConfig, store: StateStore) -> Result<()> {
                                     error!("HTTPS 连接处理失败({peer}): {e:#}");
                                 }
                             }
-                            Err(e) => error!("TLS 握手失败({peer}): {e:#}"),
+                            Err(e) => log_handshake_error(peer, &e, resolver.has_cert()),
                         }
                     });
                 }
@@ -106,15 +159,19 @@ pub async fn run(cfg: RuntimeConfig, store: StateStore) -> Result<()> {
         }
     });
 
-    // 启动 ACME 自动签发/续期循环（默认 Let's Encrypt，HTTP-01）。
-    if let Some(acme) = crate::acme::AcmeManager::from_config(&cfg, store.clone(), acme_challenges.clone(), runtime.cert_resolver.clone())? {
-        tokio::spawn(async move {
-            acme.run_loop().await;
-        });
-        info!("ACME 自动证书任务已启动");
-    } else {
-        warn!("ACME 未启动（未启用或无 acme 站点或邮箱为空）");
-    }
+    // ACME 常驻监督循环：每轮重读配置，面板改邮箱/开关后自动接管。
+    let acme = crate::acme::AcmeManager::new(
+        cfg.clone(),
+        store.clone(),
+        acme_challenges.clone(),
+        runtime.cert_resolver.clone(),
+        acme_status.clone(),
+        renew_request.clone(),
+    );
+    tokio::spawn(async move {
+        acme.run_loop().await;
+    });
+    info!("ACME 监督循环已启动（未启用/缺邮箱时自动空转，状态见面板）");
 
     loop {
         // 接收客户端连接。
@@ -127,14 +184,6 @@ pub async fn run(cfg: RuntimeConfig, store: StateStore) -> Result<()> {
             }
         });
     }
-}
-
-/// 启动管理面板 HTTP 服务。
-async fn run_admin(listen: SocketAddr, cfg: RuntimeConfig, store: StateStore) -> Result<()> {
-    let app: Router = control::router(cfg, store);
-    let listener = TcpListener::bind(listen).await?;
-    axum::serve(listener, app).await?;
-    Ok(())
 }
 
 /// 处理单个 TCP 连接（HTTP/1.1）。
@@ -156,7 +205,11 @@ async fn serve_conn(stream: TcpStream, peer: SocketAddr, state: ProxyState) -> R
 }
 
 /// 处理单个 TLS 连接（HTTPS，HTTP/1.1）。
-async fn serve_tls_conn(stream: tokio_rustls::server::TlsStream<TcpStream>, peer: SocketAddr, state: ProxyState) -> Result<()> {
+async fn serve_tls_conn(
+    stream: tokio_rustls::server::TlsStream<TcpStream>,
+    peer: SocketAddr,
+    state: ProxyState,
+) -> Result<()> {
     let io = TokioIo::new(stream);
     let service = service_fn(move |req| {
         let state = state.clone();
@@ -173,21 +226,27 @@ async fn serve_tls_conn(stream: tokio_rustls::server::TlsStream<TcpStream>, peer
 }
 
 /// 处理单个 HTTP 请求。
-async fn handle_request(req: Request<Incoming>, peer: SocketAddr, state: ProxyState, is_tls: bool) -> Response<Full<Bytes>> {
+async fn handle_request(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    state: ProxyState,
+    is_tls: bool,
+) -> Response<ProxyBody> {
     // ACME HTTP-01 challenge 响应（优先于跳转/路由）。
     if let Some(resp) = try_serve_acme_challenge(&req, &state) {
         return resp;
     }
 
-    // 选择匹配站点。
-    let Some(site) = select_site(&state.cfg, &req) else {
+    // 选择匹配站点（读当前配置快照，支持面板热更新）。
+    let cfg = state.cfg.get();
+    let Some(site) = select_site(&cfg, &req) else {
         return text_response(StatusCode::NOT_FOUND, "No matching site");
     };
 
     // HTTP -> HTTPS 跳转（当站点要求时）。
     if site.https.redirect_http && !is_tls {
         if let Some(location) = build_https_redirect(&req) {
-            let mut resp = Response::new(Full::new(Bytes::new()));
+            let mut resp = Response::new(boxed_body(Full::new(Bytes::new())));
             *resp.status_mut() = StatusCode::MOVED_PERMANENTLY;
             resp.headers_mut().insert(
                 hyper::header::LOCATION,
@@ -198,8 +257,18 @@ async fn handle_request(req: Request<Incoming>, peer: SocketAddr, state: ProxySt
     }
 
     // WebSocket/升级请求走隧道转发。
-    if is_upgrade_request(&req) && site_option_websocket(&site, &state.cfg) {
-        return handle_upgrade(req, &site, peer).await;
+    if is_upgrade_request(&req) && site_option_websocket(&site, &cfg) {
+        // 升级隧道同样走选路，失败时标记健康状态。
+        let Some(target) = state.balancer.pick(&site.name, &site.to.targets()) else {
+            return text_response(StatusCode::BAD_GATEWAY, "No upstream");
+        };
+        let resp = handle_upgrade(req, &target.url, &site, peer).await;
+        if resp.status().is_server_error() {
+            state.balancer.mark_failure(&target.url);
+        } else {
+            state.balancer.mark_success(&target.url);
+        }
+        return resp;
     }
 
     // 普通 HTTP 请求转发。
@@ -215,11 +284,43 @@ async fn handle_request(req: Request<Incoming>, peer: SocketAddr, state: ProxySt
 /// 选择匹配站点（按配置顺序，首个命中）。
 fn select_site(cfg: &RuntimeConfig, req: &Request<Incoming>) -> Option<SiteConfig> {
     let host = extract_host(req);
-    let path = req.uri().path().to_string();
-    cfg.sites
+    best_site(&cfg.sites, host.as_deref(), req.uri().path()).cloned()
+}
+
+/// 选出最具体的匹配站点（精确 host 优先于通配/兜底，避免 catch-all 抢走具体域名）。
+fn best_site<'a>(
+    sites: &'a [SiteConfig],
+    host: Option<&str>,
+    path: &str,
+) -> Option<&'a SiteConfig> {
+    /// host 规则的具体度：精确 > 窄通配/regex > 兜底 `*`。
+    fn specificity(site: &SiteConfig) -> usize {
+        let m = &site.match_rule;
+        match (&m.host, &m.host_wildcard, &m.host_regex) {
+            (Some(_), _, _) => 1000,
+            (_, Some(pattern), _) => {
+                // 通配符越具体（长度越长、星号越少）优先级越高；`*` 为最低。
+                if pattern == "*" {
+                    0
+                } else {
+                    500 + pattern.len()
+                }
+            }
+            (_, _, Some(_)) => 400,
+            _ => 0,
+        }
+    }
+    let mut best: Option<(&SiteConfig, usize)> = None;
+    for site in sites
         .iter()
-        .find(|s| s.enabled && match_host(s, host.as_deref()) && match_path(s, &path))
-        .cloned()
+        .filter(|s| s.enabled && match_host(s, host) && match_path(s, path))
+    {
+        let score = specificity(site);
+        if best.map(|(_, s)| score > s).unwrap_or(true) {
+            best = Some((site, score));
+        }
+    }
+    best.map(|(site, _)| site)
 }
 
 /// 提取请求 Host。
@@ -236,7 +337,9 @@ fn extract_host(req: &Request<Incoming>) -> Option<String> {
 
 /// 主机匹配（精确/通配符/正则）。
 fn match_host(site: &SiteConfig, host: Option<&str>) -> bool {
-    let Some(host) = host else { return false; };
+    let Some(host) = host else {
+        return false;
+    };
     let m = &site.match_rule;
     if let Some(exact) = &m.host {
         return host == exact.to_lowercase();
@@ -245,7 +348,9 @@ fn match_host(site: &SiteConfig, host: Option<&str>) -> bool {
         return wildcard_match(&pattern.to_lowercase(), host);
     }
     if let Some(re) = &m.host_regex {
-        return regex::Regex::new(re).map(|r| r.is_match(host)).unwrap_or(false);
+        return regex::Regex::new(re)
+            .map(|r| r.is_match(host))
+            .unwrap_or(false);
     }
     false
 }
@@ -260,7 +365,9 @@ fn match_path(site: &SiteConfig, path: &str) -> bool {
         return wildcard_match(pattern, path);
     }
     if let Some(re) = &m.path_regex {
-        return regex::Regex::new(re).map(|r| r.is_match(path)).unwrap_or(false);
+        return regex::Regex::new(re)
+            .map(|r| r.is_match(path))
+            .unwrap_or(false);
     }
     // 默认匹配根路径前缀。
     path.starts_with('/')
@@ -281,7 +388,9 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         }
     }
     re.push('$');
-    regex::Regex::new(&re).map(|r| r.is_match(text)).unwrap_or(false)
+    regex::Regex::new(&re)
+        .map(|r| r.is_match(text))
+        .unwrap_or(false)
 }
 
 /// 判断是否为升级请求（如 WebSocket）。
@@ -296,7 +405,9 @@ fn is_upgrade_request(req: &Request<Incoming>) -> bool {
 
 /// 判断站点是否启用 WebSocket。
 fn site_option_websocket(site: &SiteConfig, cfg: &RuntimeConfig) -> bool {
-    site.options.websocket.unwrap_or(cfg.main.defaults.websocket)
+    site.options
+        .websocket
+        .unwrap_or(cfg.main.defaults.websocket)
 }
 
 /// 是否 HTTPS（由入口连接类型决定）。
@@ -322,41 +433,126 @@ async fn proxy_http(
     peer: SocketAddr,
     state: &ProxyState,
     is_tls: bool,
-) -> Result<Response<Full<Bytes>>> {
+) -> Result<Response<ProxyBody>> {
     // 内置默认页（生产交付默认站点使用，避免示例/测试上游）。
-    if site.to.url.trim() == "builtin:default" {
-        return Ok(builtin_default_page(&state.cfg, site));
+    if site.to.targets().iter().any(|t| t.url == "builtin:default") {
+        return Ok(builtin_default_page(&state.cfg.get(), site));
     }
-    // 构造上游 URI。
-    let upstream_uri = build_upstream_uri(&site.to.url, req.uri())?;
+    // 选路：健康主上游 → 备份上游（被动健康检查，失败冷却 30 秒）。
+    let targets = site.to.targets();
+    let target = state
+        .balancer
+        .pick(&site.name, &targets)
+        .ok_or_else(|| anyhow!("站点 {} 没有可用上游", site.name))?;
+    // 原始请求 URI（重试时用于重建目标地址）。
+    let original_uri = req.uri().clone();
 
     // 先提取构造转发头所需信息，避免可变/不可变借用冲突。
     let original_host = req.headers().get(HOST).cloned();
     let client_ip = peer.ip().to_string();
-    let xff = req.headers()
+    // 客户端接受的编码需要在请求被消费前取出（决定响应是否压缩）。
+    let client_accept_encoding = req
+        .headers()
+        .get(hyper::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let xff = req
+        .headers()
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok())
         .map(|v| format!("{v}, {client_ip}"))
         .unwrap_or_else(|| client_ip.clone());
 
     // 处理请求头（转发头/自定义头）。
-    prepare_forward_headers(req.headers_mut(), original_host.as_ref(), &xff, &client_ip, site, &state.cfg, is_tls);
+    prepare_forward_headers(
+        req.headers_mut(),
+        original_host.as_ref(),
+        &xff,
+        &client_ip,
+        site,
+        &state.cfg.get(),
+        is_tls,
+    );
 
-    // 替换目标 URI 和 Host。
-    *req.uri_mut() = upstream_uri.clone();
-    if let Some(authority) = upstream_uri.authority().map(|a| a.as_str()) {
-        req.headers_mut()
-            .insert(HOST, HeaderValue::from_str(authority).context("设置上游 Host 失败")?);
+    // 失败换上游：仅幂等方法且无请求体时重建请求重试一次。
+    let method = req.method().clone();
+    let retry_version = req.version();
+    let retry_headers = req.headers().clone();
+    let empty_body = req
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == "0")
+        .unwrap_or(true)
+        && req
+            .headers()
+            .get(hyper::header::TRANSFER_ENCODING)
+            .is_none();
+    let can_retry = empty_body && matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let mut candidates = vec![target.url.clone()];
+    if can_retry {
+        for other in targets.iter().filter(|t| t.url != target.url) {
+            if !state.balancer.is_healthy(&other.url) {
+                continue;
+            }
+            candidates.push(other.url.clone());
+            break;
+        }
     }
 
-    // 发送到上游。
-    let upstream_resp = state
-        .client
-        .request(req)
-        .await
-        .context("请求上游失败")?;
+    // 依次尝试候选上游（首个失败则换下一个）。
+    let mut pending = Some(req.map(boxed_body));
+    let mut upstream_resp = None;
+    for (index, url) in candidates.iter().enumerate() {
+        let upstream_uri = build_upstream_uri(url, &original_uri)?;
+        let request = match pending.take() {
+            Some(mut r) => {
+                *r.uri_mut() = upstream_uri.clone();
+                r
+            }
+            None => {
+                // 重建同语义请求（幂等且无 body，可安全重放）。
+                let mut builder = Request::builder()
+                    .method(method.clone())
+                    .uri(upstream_uri.clone())
+                    .version(retry_version);
+                if let Some(headers) = builder.headers_mut() {
+                    *headers = retry_headers.clone();
+                }
+                builder
+                    .body(boxed_body(Full::new(Bytes::new())))
+                    .context("重建重试请求失败")?
+            }
+        };
+        let mut request = request;
+        if let Some(authority) = upstream_uri.authority().map(|a| a.as_str()) {
+            request.headers_mut().insert(
+                HOST,
+                HeaderValue::from_str(authority).context("设置上游 Host 失败")?,
+            );
+        }
+        match state.client.request(request).await {
+            Ok(resp) => {
+                if resp.status().is_server_error() {
+                    state.balancer.mark_failure(url);
+                } else {
+                    state.balancer.mark_success(url);
+                }
+                upstream_resp = Some(resp);
+                break;
+            }
+            Err(e) => {
+                state.balancer.mark_failure(url);
+                let last = index + 1 >= candidates.len();
+                if last {
+                    return Err(e).context("请求上游失败");
+                }
+            }
+        }
+    }
+    let upstream_resp = upstream_resp.ok_or_else(|| anyhow!("没有可用的上游连接"))?;
 
-    // 读取上游响应体（v0.1 简化为缓冲；后续可优化为流式）。
+    // 响应体默认直通（流式），仅需要压缩时才缓冲。
     let status = upstream_resp.status();
     let mut resp_builder = Response::builder().status(status);
     // 复制响应头。
@@ -367,16 +563,64 @@ async fn proxy_http(
     }
     // 应用站点响应头规则。
     let mut resp = resp_builder
-        .body(Full::new(Bytes::new()))
+        .body(boxed_body(Full::new(Bytes::new())))
         .context("构建响应失败")?;
     apply_response_header_rules(resp.headers_mut(), site);
 
-    let body_bytes = upstream_resp
-        .collect()
-        .await
-        .context("读取上游响应体失败")?
-        .to_bytes();
-    *resp.body_mut() = Full::new(body_bytes);
+    // gzip 判定：只有已声明长度且为文本类时才缓冲压缩，其余一律直通。
+    let policy = site
+        .options
+        .gzip
+        .clone()
+        .unwrap_or_else(|| state.cfg.get().main.defaults.gzip.clone());
+    let headers = resp.headers();
+    let content_type = headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_encoding = headers
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    // 无 Content-Length（chunked/流式）按 0 处理，避免把大响应读进内存。
+    let declared_len = headers
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let compressible = compress::should_compress(
+        &policy,
+        client_accept_encoding.as_deref(),
+        status.as_u16(),
+        content_type.as_deref(),
+        content_encoding.as_deref(),
+        declared_len,
+    );
+    if compressible {
+        let body_bytes = upstream_resp
+            .collect()
+            .await
+            .context("读取上游响应体失败")?
+            .to_bytes();
+        let packed = Bytes::from(compress::gzip(&body_bytes)?);
+        let headers = resp.headers_mut();
+        headers.insert(
+            hyper::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        headers.insert(
+            hyper::header::VARY,
+            HeaderValue::from_static("Accept-Encoding"),
+        );
+        headers.insert(
+            hyper::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&packed.len().to_string())?,
+        );
+        *resp.body_mut() = boxed_body(Full::new(packed));
+    } else {
+        // 直通上游 body：内存占用与响应体大小无关。
+        *resp.body_mut() = boxed_body(upstream_resp.into_body());
+    }
     *resp.status_mut() = status;
     Ok(resp)
 }
@@ -399,7 +643,10 @@ fn build_upstream_uri(upstream: &str, original: &Uri) -> Result<Uri> {
         path_and_query.push_str(q);
     }
     let scheme = base.scheme_str().unwrap_or("http");
-    let authority = base.authority().ok_or_else(|| anyhow!("上游地址缺少 authority"))?.as_str();
+    let authority = base
+        .authority()
+        .ok_or_else(|| anyhow!("上游地址缺少 authority"))?
+        .as_str();
     let uri = format!("{}://{}{}", scheme, authority, path_and_query)
         .parse::<Uri>()
         .context("构建上游 URI 失败")?;
@@ -427,7 +674,10 @@ fn prepare_forward_headers(
     }
 
     // 转发头。
-    let forward = site.options.forward_headers.unwrap_or(cfg.main.defaults.forward_headers);
+    let forward = site
+        .options
+        .forward_headers
+        .unwrap_or(cfg.main.defaults.forward_headers);
     if forward {
         // X-Forwarded-For 追加客户端 IP。
         if let Ok(v) = HeaderValue::from_str(xff) {
@@ -435,7 +685,10 @@ fn prepare_forward_headers(
         }
         // X-Forwarded-Proto：根据入口协议设置。
         let proto = if is_tls { "https" } else { "http" };
-        headers.insert(HeaderName::from_static("x-forwarded-proto"), HeaderValue::from_static(proto));
+        headers.insert(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static(proto),
+        );
         // X-Forwarded-Host。
         if let Some(host) = original_host.cloned() {
             headers.insert(HeaderName::from_static("x-forwarded-host"), host);
@@ -453,7 +706,10 @@ fn prepare_forward_headers(
         }
     }
     for (k, v) in &site.headers.add_to_request {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
             headers.insert(name, value);
         }
     }
@@ -467,7 +723,10 @@ fn apply_response_header_rules(headers: &mut hyper::HeaderMap, site: &SiteConfig
         }
     }
     for (k, v) in &site.headers.add_to_response {
-        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
             headers.insert(name, value);
         }
     }
@@ -490,9 +749,14 @@ fn is_hop_by_hop_header(name: &str) -> bool {
 }
 
 /// 处理 WebSocket/Upgrade 隧道（简化实现：建立上游连接并双向拷贝）。
-async fn handle_upgrade(req: Request<Incoming>, site: &SiteConfig, _peer: SocketAddr) -> Response<Full<Bytes>> {
+async fn handle_upgrade(
+    req: Request<Incoming>,
+    upstream_url: &str,
+    site: &SiteConfig,
+    _peer: SocketAddr,
+) -> Response<ProxyBody> {
     // 仅支持 HTTP 上游的升级透传（v0.1）。
-    let upstream = match site.to.url.parse::<Uri>() {
+    let upstream = match upstream_url.parse::<Uri>() {
         Ok(u) => u,
         Err(_) => return text_response(StatusCode::BAD_GATEWAY, "Invalid upstream"),
     };
@@ -500,7 +764,13 @@ async fn handle_upgrade(req: Request<Incoming>, site: &SiteConfig, _peer: Socket
         Some(h) => h.to_string(),
         None => return text_response(StatusCode::BAD_GATEWAY, "Invalid upstream host"),
     };
-    let port = upstream.port_u16().unwrap_or(if upstream.scheme_str() == Some("https") { 443 } else { 80 });
+    let port = upstream
+        .port_u16()
+        .unwrap_or(if upstream.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
     let upstream_addr = format!("{}:{}", host, port);
 
     // 先连接上游。
@@ -554,7 +824,7 @@ async fn handle_upgrade(req: Request<Incoming>, site: &SiteConfig, _peer: Socket
     });
 
     // 返回 101 协议切换响应给客户端（由 hyper upgrade 配合处理）。
-    let mut resp = Response::new(Full::new(Bytes::new()));
+    let mut resp = Response::new(boxed_body(Full::new(Bytes::new())));
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     // 复制升级相关头。
     // 注意：hyper 在 upgrade 场景下通常由客户端/服务端握手头驱动，这里做最小透传。
@@ -580,6 +850,7 @@ fn req_headers_upgrade_value(_site: &SiteConfig) -> Option<String> {
 /// 根据配置与 .nodb 证书真源构建 HTTPS 运行时（单向流：DB -> 本地 PEM -> TLS）。
 async fn build_https_runtime(cfg: &RuntimeConfig, store: &StateStore) -> Result<HttpsRuntime> {
     // 确保 rustls crypto provider 已安装（ring）。
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let mut resolver = tls::SniCertResolver::new();
@@ -595,27 +866,49 @@ async fn build_https_runtime(cfg: &RuntimeConfig, store: &StateStore) -> Result<
             "acme" => Some(format!("acme__{}", site.name)),
             _ => None,
         };
-        let Some(cert_name) = cert_name else { continue; };
+        let Some(cert_name) = cert_name else {
+            continue;
+        };
         let Some(cert) = store.get_cert(&cert_name)? else {
             if site.https.mode == "manual" {
                 warn!("站点 {} 引用的证书不存在于 .nodb: {}", site.name, cert_name);
             } else {
-                info!("站点 {} 暂无 ACME 证书，等待自动签发: {}", site.name, cert_name);
+                info!(
+                    "站点 {} 暂无 ACME 证书，等待自动签发: {}",
+                    site.name, cert_name
+                );
             }
             continue;
         };
 
-        // 单向流：从 DB 生成本地 PEM（派生物）。
-        let (cert_path, key_path) = tls::materialize_cert_files(
+        // 未签发/签发失败的占位记录（PEM 为空）属正常中间态：跳过该站点，不影响启动。
+        if cert.cert_pem.trim().is_empty() || cert.key_pem.trim().is_empty() {
+            warn!(
+                "站点 {} 的证书尚未签发（{}），跳过 SNI 绑定，等待自动签发",
+                site.name, cert.name
+            );
+            continue;
+        }
+        // 单向流：运行态直接从 .nodb 真源的字节装载；磁盘 PEM 仅作派生物。
+        let loaded_cert =
+            match tls::load_pem_from_bytes(cert.cert_pem.as_bytes(), cert.key_pem.as_bytes()) {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    // 单张证书损坏只影响该站点，不阻断整机启动。
+                    warn!(
+                        "站点 {} 的证书无法解析（{}）: {:#}，跳过该站点",
+                        site.name, cert.name, e
+                    );
+                    continue;
+                }
+            };
+        // 重写派生 PEM（以 DB 为准自愈盘上差异）。
+        let _ = tls::materialize_cert_files(
             &cfg.main.lets_encrypt.certs_dir,
             &cert.name,
             &cert.cert_pem,
             &cert.key_pem,
-        )?;
-        let loaded_cert = tls::load_pem_cert(
-            cert_path.to_string_lossy().as_ref(),
-            key_path.to_string_lossy().as_ref(),
-        )?;
+        );
         // 绑定站点 host（精确/通配符）。正则主机暂不用于 SNI 选择。
         if let Some(host) = &site.match_rule.host {
             resolver.add(host, loaded_cert)?;
@@ -626,16 +919,23 @@ async fn build_https_runtime(cfg: &RuntimeConfig, store: &StateStore) -> Result<
             resolver.add(host, lc)?;
             loaded += 1;
         } else {
-            warn!("站点 {} 使用 regex host，v0.1 暂不支持用于 SNI 证书匹配", site.name);
+            warn!(
+                "站点 {} 使用 regex host，v0.1 暂不支持用于 SNI 证书匹配",
+                site.name
+            );
         }
     }
 
+    let has_cert = loaded > 0;
     let resolver = Arc::new(tls::ReloadableCertResolver::new(resolver));
-    if loaded == 0 {
-        warn!("HTTPS 已监听但当前无可用证书；ACME 首次签发成功后会自动热加载");
+    if !has_cert {
+        warn!("HTTPS 已监听但当前无可用证书；签发/导入后自动热加载");
     }
     let tls_config = tls::build_sni_server_config(resolver.clone())?;
-    Ok(HttpsRuntime { tls_config, cert_resolver: resolver })
+    Ok(HttpsRuntime {
+        tls_config,
+        cert_resolver: resolver,
+    })
 }
 
 /// HTTPS 运行时（TLS 配置 + 可热更新证书解析器）。
@@ -647,23 +947,47 @@ struct HttpsRuntime {
     cert_resolver: Arc<tls::ReloadableCertResolver>,
 }
 
-/// 绑定监听端口（优先 IPv6 双栈，失败则回退 IPv4）。
-async fn bind_dual_stack(port: u16) -> Result<TcpListener> {
-    // 先尝试 [::]:port（多数 Linux/macOS 可双栈接收 IPv4+IPv6）。
+/// 绑定监听端口（优先 IPv6 双栈，失败回退 IPv4）；都被占用时报错退出。
+async fn bind_port(port: u16, label: &str) -> Result<TcpListener> {
     let v6 = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
     match TcpListener::bind(v6).await {
-        Ok(l) => Ok(l),
-        Err(_) => {
-            // 回退 IPv4。
+        Ok(listener) => Ok(listener),
+        Err(v6_err) => {
             let v4 = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port));
-            let l = TcpListener::bind(v4).await?;
-            Ok(l)
+            match TcpListener::bind(v4).await {
+                Ok(listener) => Ok(listener),
+                Err(v4_err) => Err(anyhow!(
+                    "{label} 监听失败: :{port}（端口被占用或权限不足；可用 ss -lntp | grep :{port} 检查）IPv6: {v6_err}, IPv4: {v4_err}"
+                )),
+            }
         }
     }
 }
 
+/// 取实际绑定地址文本（面板展示用）。
+fn bound_text(listener: &TcpListener) -> String {
+    listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
+
+/// 按错误严重程度记录 TLS 握手失败，避免无证书/扫描器场景刷屏。
+fn log_handshake_error(peer: SocketAddr, err: &std::io::Error, has_cert: bool) {
+    let msg = format!("{err:#}");
+    // 无证书时握手必然失败；客户端缺少签名算法扩展属于对端不兼容，均降为 debug。
+    if !has_cert || msg.contains("peer is incompatible") {
+        tracing::debug!("TLS 握手失败({peer}): {msg}");
+    } else {
+        error!("TLS 握手失败({peer}): {msg}");
+    }
+}
+
 /// 处理 ACME HTTP-01 challenge 请求。
-fn try_serve_acme_challenge(req: &Request<Incoming>, state: &ProxyState) -> Option<Response<Full<Bytes>>> {
+fn try_serve_acme_challenge(
+    req: &Request<Incoming>,
+    state: &ProxyState,
+) -> Option<Response<ProxyBody>> {
     let path = req.uri().path();
     let prefix = "/.well-known/acme-challenge/";
     if !path.starts_with(prefix) {
@@ -671,7 +995,10 @@ fn try_serve_acme_challenge(req: &Request<Incoming>, state: &ProxyState) -> Opti
     }
     let token = path.trim_start_matches(prefix).trim();
     if token.is_empty() {
-        return Some(text_response(StatusCode::NOT_FOUND, "challenge token missing"));
+        return Some(text_response(
+            StatusCode::NOT_FOUND,
+            "challenge token missing",
+        ));
     }
     let guard = state.acme_challenges.read().ok()?;
     if let Some(key_auth) = guard.get(token) {
@@ -681,15 +1008,12 @@ fn try_serve_acme_challenge(req: &Request<Incoming>, state: &ProxyState) -> Opti
 }
 
 /// 内置默认页（用于未配置业务上游时的生产默认站点）。
-fn builtin_default_page(cfg: &RuntimeConfig, site: &SiteConfig) -> Response<Full<Bytes>> {
+fn builtin_default_page(cfg: &RuntimeConfig, site: &SiteConfig) -> Response<ProxyBody> {
     let body = format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Inlet 已运行</title>        <style>body{{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#0b1020;color:#eef2ff;margin:0;padding:40px}}        .card{{max-width:860px;margin:0 auto;background:#121936;border:1px solid #263056;border-radius:14px;padding:28px}}        h1{{margin:0 0 10px;font-size:28px}}p{{line-height:1.7;color:#c7d2fe}}code{{background:#0b1020;padding:2px 6px;border-radius:6px}}        .muted{{color:#9aa7d6;font-size:14px}}ul{{line-height:1.8}}</style></head><body><div class=\"card\">        <h1>Inlet 已启动</h1><p>默认站点 <code>{}</code> 正在运行，但尚未配置业务上游。</p>        <p>下一步：编辑 <code>conf.d/00-default.toml</code>（或新增站点文件），将 <code>site.to.url</code> 指向你的服务地址，然后重载/重启 Inlet。</p>        <ul><li>HTTP: <code>{}</code></li><li>HTTPS: <code>{}</code></li><li>Admin: <code>{}</code></li></ul>        <p class=\"muted\">管理面板首次使用需先初始化管理员账号。此页面为内置默认页，可通过配置站点上游替换。</p>        </div></body></html>",
-        site.name,
-        cfg.main.ports.http,
-        cfg.main.ports.https,
-        cfg.main.admin.listen
+        site.name, cfg.main.ports.http, cfg.main.ports.https, cfg.main.admin.listen
     );
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
+    let mut resp = Response::new(boxed_body(Full::new(Bytes::from(body))));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
@@ -699,12 +1023,191 @@ fn builtin_default_page(cfg: &RuntimeConfig, site: &SiteConfig) -> Response<Full
 }
 
 /// 构造纯文本响应。
-fn text_response(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from(msg.to_string())));
+fn text_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
+    let mut resp = Response::new(boxed_body(Full::new(Bytes::from(msg.to_string()))));
     *resp.status_mut() = status;
     resp.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{
+        AdminConfig, DefaultsConfig, LetsEncryptConfig, MainConfig, MatchConfig, PortsConfig,
+        ServiceConfig, SiteHttpsConfig, SiteOptionsConfig, StateConfig, UpstreamConfig,
+    };
+    use crate::state::CertRecord;
+
+    /// 构造最小运行配置（一个 ACME 站点）。
+    fn runtime_config(certs_dir: &str) -> RuntimeConfig {
+        let main = MainConfig {
+            version: 1,
+            service: ServiceConfig {
+                data_dir: "./data".to_string(),
+                log: "info".to_string(),
+            },
+            ports: PortsConfig {
+                http: 8080,
+                https: 8443,
+            },
+            admin: AdminConfig {
+                enabled: true,
+                listen: "127.0.0.1:81".to_string(),
+                allow_first_setup: true,
+                require_https: false,
+                trusted_proxies: Vec::new(),
+            },
+            state: StateConfig {
+                db: "./test.nodb".to_string(),
+            },
+            lets_encrypt: LetsEncryptConfig {
+                enabled: false,
+                email: String::new(),
+                mode: "staging".to_string(),
+                certs_dir: certs_dir.to_string(),
+                accounts_dir: "./acme".to_string(),
+                renew_before_days: 30,
+            },
+            defaults: DefaultsConfig {
+                connect_timeout_secs: 5,
+                upstream_timeout_secs: 30,
+                max_body_mb: 10,
+                websocket: true,
+                gzip: "auto".to_string(),
+                forward_headers: true,
+                redirect_http_to_https: false,
+            },
+        };
+        let site = SiteConfig {
+            name: "demo".to_string(),
+            enabled: true,
+            match_rule: MatchConfig {
+                host: Some("demo.test".to_string()),
+                ..Default::default()
+            },
+            to: UpstreamConfig {
+                url: "http://127.0.0.1:3000".to_string(),
+                upstreams: Vec::new(),
+            },
+            https: SiteHttpsConfig {
+                mode: "acme".to_string(),
+                cert_name: None,
+                redirect_http: false,
+            },
+            options: SiteOptionsConfig::default(),
+            headers: Default::default(),
+        };
+        RuntimeConfig {
+            main,
+            sites: vec![site],
+        }
+    }
+
+    /// 构造一个指向临时目录的存储。
+    fn temp_store(tag: &str) -> (std::path::PathBuf, StateStore) {
+        let dir = std::env::temp_dir().join(format!("inlet-test-{tag}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let store =
+            StateStore::open(dir.join("state.nodb").to_str().expect("路径")).expect("打开状态库");
+        (dir, store)
+    }
+
+    /// 占位记录（PEM 为空）不应导致启动失败。
+    #[tokio::test]
+    async fn skips_empty_cert_record() {
+        let (dir, store) = temp_store("empty");
+        store
+            .upsert_cert(&CertRecord {
+                name: "acme__demo".to_string(),
+                domain: "demo.test".to_string(),
+                source: "acme".to_string(),
+                cert_pem: String::new(),
+                key_pem: String::new(),
+                chain_pem: String::new(),
+                not_before: String::new(),
+                not_after: String::new(),
+                status: "error".to_string(),
+                last_error: "签发失败".to_string(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .expect("写入占位记录");
+        let cfg = runtime_config(dir.to_str().expect("路径"));
+        let runtime = build_https_runtime(&cfg, &store)
+            .await
+            .expect("不应启动失败");
+        assert!(!runtime.cert_resolver.has_cert());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 精确 host 站点必须优先于 `*` 兜底站点（顺序无关）。
+    #[test]
+    fn exact_host_beats_catch_all() {
+        /// 构造指定 host 规则的站点。
+        fn site(name: &str, host: Option<&str>, wildcard: Option<&str>) -> SiteConfig {
+            SiteConfig {
+                name: name.to_string(),
+                enabled: true,
+                match_rule: MatchConfig {
+                    host: host.map(str::to_string),
+                    host_wildcard: wildcard.map(str::to_string),
+                    path_prefix: Some("/".to_string()),
+                    ..Default::default()
+                },
+                to: UpstreamConfig {
+                    url: "http://127.0.0.1:3000".to_string(),
+                    upstreams: Vec::new(),
+                },
+                https: SiteHttpsConfig {
+                    mode: "off".to_string(),
+                    cert_name: None,
+                    redirect_http: false,
+                },
+                options: SiteOptionsConfig::default(),
+                headers: Default::default(),
+            }
+        }
+        let sites = vec![
+            site("default", None, Some("*")),
+            site("hub", Some("hub.test.local"), None),
+        ];
+        let picked = best_site(&sites, Some("hub.test.local"), "/").expect("应有匹配");
+        assert_eq!(picked.name, "hub");
+        let fallback = best_site(&sites, Some("other.test.local"), "/").expect("应有兜底");
+        assert_eq!(fallback.name, "default");
+    }
+
+    /// 合法证书应被装载并可用于 SNI。
+    #[tokio::test]
+    async fn loads_valid_cert_record() {
+        let (dir, store) = temp_store("valid");
+        let params =
+            rcgen::CertificateParams::new(vec!["demo.test".to_string()]).expect("证书参数");
+        let key = rcgen::KeyPair::generate().expect("私钥");
+        let cert = params.self_signed(&key).expect("签发");
+        store
+            .upsert_cert(&CertRecord {
+                name: "acme__demo".to_string(),
+                domain: "demo.test".to_string(),
+                source: "acme".to_string(),
+                cert_pem: cert.pem(),
+                key_pem: key.serialize_pem(),
+                chain_pem: String::new(),
+                not_before: String::new(),
+                not_after: String::new(),
+                status: "active".to_string(),
+                last_error: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .expect("写入证书");
+        let cfg = runtime_config(dir.to_str().expect("路径"));
+        let runtime = build_https_runtime(&cfg, &store).await.expect("应装载成功");
+        assert!(runtime.cert_resolver.has_cert());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

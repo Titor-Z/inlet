@@ -1,6 +1,6 @@
 [package]
 name = "inlet"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Inlet: 轻量级 Rust 通用反向代理服务器"
@@ -35,5 +35,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }
 instant-acme = "0.8"
+mime_guess = "2"
+rust-embed = "8"
 rcgen = "0.13"
 x509-parser = "0.16"
+flate2 = "1"

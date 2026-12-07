@@ -1,10 +1,11 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 /// 运行时完整配置（主配置 + 站点片段合并后的结果）。
 #[derive(Debug, Clone)]
@@ -13,23 +14,6 @@ pub struct RuntimeConfig {
     pub main: MainConfig,
     /// 合并后的站点列表（按 conf.d 文件名顺序）。
     pub sites: Vec<SiteConfig>,
-    /// 主配置文件所在目录（用于解析 conf.d）。
-    pub base_dir: PathBuf,
-}
-
-impl RuntimeConfig {
-    /// 服务配置便捷访问。
-    pub fn service(&self) -> &ServiceConfig {
-        &self.main.service
-    }
-    /// 端口配置便捷访问。
-    pub fn ports(&self) -> &PortsConfig {
-        &self.main.ports
-    }
-    /// 管理面板配置便捷访问。
-    pub fn admin(&self) -> &AdminConfig {
-        &self.main.admin
-    }
 }
 
 /// 主配置（inlet.toml）。
@@ -67,8 +51,51 @@ pub struct PortsConfig {
     pub http: u16,
     /// HTTPS 监听端口。
     pub https: u16,
-    /// 管理面板监听端口。
-    pub admin: u16,
+}
+
+/// 可在运行时热替换的配置句柄（代理与面板共享）。
+#[derive(Clone)]
+pub struct SharedConfig {
+    /// 内部为可读写锁包裹的配置快照。
+    inner: Arc<RwLock<Arc<RuntimeConfig>>>,
+}
+
+impl SharedConfig {
+    /// 用初始配置创建共享句柄。
+    pub fn new(cfg: RuntimeConfig) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(Arc::new(cfg))),
+        }
+    }
+
+    /// 读取当前配置快照（Arc 克隆，读取代价低）。
+    pub fn get(&self) -> Arc<RuntimeConfig> {
+        match self.inner.read() {
+            Ok(guard) => guard.clone(),
+            Err(poison) => poison.into_inner().clone(),
+        }
+    }
+
+    /// 替换配置快照（仅在校验通过后调用）。
+    pub fn replace(&self, cfg: RuntimeConfig) {
+        match self.inner.write() {
+            Ok(mut guard) => *guard = Arc::new(cfg),
+            Err(poison) => *poison.into_inner() = Arc::new(cfg),
+        }
+    }
+}
+
+/// 面板可写的 ACME 设置（仅这四项允许从面板修改）。
+#[derive(Debug, Clone, Deserialize)]
+pub struct AcmeSettings {
+    /// 是否启用自动签发。
+    pub enabled: bool,
+    /// 账号邮箱。
+    pub email: String,
+    /// 环境模式：production/staging。
+    pub mode: String,
+    /// 提前续期天数。
+    pub renew_before_days: u32,
 }
 
 /// 管理面板配置。
@@ -153,10 +180,10 @@ pub struct SiteConfig {
     /// HTTPS 配置。
     pub https: SiteHttpsConfig,
     /// 站点行为选项。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "SiteOptionsConfig::is_empty")]
     pub options: SiteOptionsConfig,
     /// 头处理配置。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "SiteHeadersConfig::is_empty")]
     pub headers: SiteHeadersConfig,
 }
 
@@ -177,11 +204,81 @@ pub struct MatchConfig {
     pub path_regex: Option<String>,
 }
 
-/// 上游配置。
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// 上游配置：单 `url` 与多 `upstreams` 二选一（多上游优先）。
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct UpstreamConfig {
-    /// 上游 URL（如 http://127.0.0.1:3000）；内置默认页可用 "builtin:default"。
+    /// 单上游 URL（如 http://127.0.0.1:3000）；内置默认页可用 "builtin:default"。
+    #[serde(default)]
     pub url: String,
+    /// 多上游列表（填写后忽略 url）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<UpstreamEntry>,
+}
+
+/// 单个上游条目。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UpstreamEntry {
+    /// 上游 URL。
+    pub url: String,
+    /// 权重（加权轮询；>=1）。
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+    /// 是否为备份上游（主上游全部不可用时才使用）。
+    #[serde(default)]
+    pub backup: bool,
+}
+
+/// 解析后的转发目标（统一单/多上游两种写法）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamTarget {
+    /// 上游 URL。
+    pub url: String,
+    /// 权重。
+    pub weight: u32,
+    /// 是否备份。
+    pub backup: bool,
+}
+
+impl UpstreamConfig {
+    /// 解析为统一目标列表；空配置返回空。
+    pub fn targets(&self) -> Vec<UpstreamTarget> {
+        if !self.upstreams.is_empty() {
+            return self
+                .upstreams
+                .iter()
+                .map(|u| UpstreamTarget {
+                    url: u.url.trim().to_string(),
+                    weight: u.weight.max(1),
+                    backup: u.backup,
+                })
+                .collect();
+        }
+        let url = self.url.trim();
+        if url.is_empty() {
+            Vec::new()
+        } else {
+            vec![UpstreamTarget {
+                url: url.to_string(),
+                weight: 1,
+                backup: false,
+            }]
+        }
+    }
+
+    /// 展示用摘要（单上游直接显示，多上游显示数量）。
+    pub fn display(&self) -> String {
+        let targets = self.targets();
+        match targets.len() {
+            0 => "-".to_string(),
+            1 => targets[0].url.clone(),
+            n => format!("{} 个上游 · {}", n, targets[0].url),
+        }
+    }
+}
+
+/// 默认权重。
+fn default_weight() -> u32 {
+    1
 }
 
 /// 站点 HTTPS 配置。
@@ -190,6 +287,7 @@ pub struct SiteHttpsConfig {
     /// 模式：acme/manual/off。
     pub mode: String,
     /// 手动证书名称（对应 .nodb 中的证书记录；mode=manual 时必填）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_name: Option<String>,
     /// 是否将 HTTP 跳转到 HTTPS。
     #[serde(default)]
@@ -199,6 +297,7 @@ pub struct SiteHttpsConfig {
 /// 站点行为选项。
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct SiteOptionsConfig {
+    // 字段见下；提供 is_empty 以便序列化时省略空表。
     /// WebSocket 开关（None 表示继承 defaults）。
     pub websocket: Option<bool>,
     /// gzip 策略（off/on/auto；None 表示继承 defaults）。
@@ -224,26 +323,311 @@ pub struct SiteHeadersConfig {
     pub remove_from_response: Vec<String>,
 }
 
+impl SiteOptionsConfig {
+    /// 是否全部继承 defaults（空表时不写入片段）。
+    fn is_empty(&self) -> bool {
+        self.websocket.is_none() && self.gzip.is_none() && self.forward_headers.is_none()
+    }
+}
+
+impl SiteHeadersConfig {
+    /// 是否没有任何头规则（空表时不写入片段）。
+    fn is_empty(&self) -> bool {
+        self.add_to_request.is_empty()
+            && self.remove_from_request.is_empty()
+            && self.add_to_response.is_empty()
+            && self.remove_from_response.is_empty()
+    }
+}
+
+/// 面板写入 ACME 设置：原子改写 inlet.toml，只动 [lets_encrypt] 段的四个键。
+/// 失败时回滚原文件，保证不半生效。
+pub fn apply_acme_settings(config_path: &Path, settings: &AcmeSettings) -> Result<RuntimeConfig> {
+    let original = fs::read_to_string(config_path)
+        .with_context(|| format!("读取配置文件失败: {}", config_path.display()))?;
+    // 先做纯文本级校验，避免写入后才发现不合法。
+    let updated = patch_lets_encrypt(&original, settings)?;
+    let parsed: MainConfig =
+        toml::from_str(&updated).with_context(|| "改写后的 inlet.toml 解析失败")?;
+    validate_main(&parsed)?;
+
+    // 备份原文件，便于人工回滚。
+    let backup = config_path.with_extension("toml.bak");
+    fs::write(&backup, &original).with_context(|| format!("写入备份失败: {}", backup.display()))?;
+
+    // 同目录临时文件 + rename，保证原子替换。
+    let tmp = config_path.with_extension("toml.tmp");
+    fs::write(&tmp, &updated).with_context(|| format!("写入临时配置失败: {}", tmp.display()))?;
+    fs::rename(&tmp, config_path)
+        .with_context(|| format!("替换配置文件失败: {}", config_path.display()))?;
+
+    // 以正式加载路径复核（含 conf.d），失败则回滚文本。
+    match load(config_path) {
+        Ok(cfg) => Ok(cfg),
+        Err(e) => {
+            let _ = fs::write(config_path, &original);
+            Err(e.context("新配置加载失败，已回滚"))
+        }
+    }
+}
+
+/// 站点片段目录（与 inlet.toml 同级）。
+fn conf_dir(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            }
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("conf.d")
+}
+
+/// 站点名转安全文件名（标识符限制为 ASCII）。
+fn site_filename(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' => c,
+            _ => '_',
+        })
+        .collect();
+    format!("{safe}.toml")
+}
+
+/// 写入/更新单个站点片段，并做全量校验（失败自动回滚，不半生效）。
+/// `previous_name` 用于改名场景：旧站点条目会被移除。
+pub fn write_site(
+    config_path: &Path,
+    site: &SiteConfig,
+    previous_name: Option<&str>,
+) -> Result<RuntimeConfig> {
+    validate_site(site)?;
+    let dir = conf_dir(config_path);
+    let current = load(config_path)?;
+    // 合并预览：新站点覆盖同名条目，改名时旧名条目一并移除。
+    let mut merged: Vec<SiteConfig> = current
+        .sites
+        .iter()
+        .filter(|other| other.name != site.name)
+        .filter(|other| Some(other.name.as_str()) != previous_name)
+        .cloned()
+        .collect();
+    merged.push(site.clone());
+    validate_sites(&merged)?;
+
+    // 目标文件内容（一个站点一个文件，便于人工阅读）。
+    let content = toml::to_string(&SiteFile {
+        site: vec![site.clone()],
+    })
+    .context("序列化站点片段失败")?;
+    let target = dir.join(site_filename(&site.name));
+
+    // 改名时清理旧站点条目（可能分布在其他文件中）。
+    let mut ops = remove_site_ops(&dir, previous_name.filter(|p| *p != site.name))?;
+    ops.retain(|(path, _)| path != &target);
+    ops.push((target, Some(content)));
+    commit_fragments(config_path, ops)
+}
+
+/// 删除站点片段（含其在多站点文件中的条目）。
+pub fn delete_site(config_path: &Path, name: &str) -> Result<RuntimeConfig> {
+    let dir = conf_dir(config_path);
+    let current = load(config_path)?;
+    if !current.sites.iter().any(|s| s.name == name) {
+        return Err(anyhow!("站点不存在: {}", name));
+    }
+    commit_fragments(config_path, remove_site_ops(&dir, Some(name))?)
+}
+
+/// 生成"移除指定站点条目"的文件操作清单（文件仅剩空站点时删除文件）。
+fn remove_site_ops(dir: &Path, name: Option<&str>) -> Result<Vec<(PathBuf, Option<String>)>> {
+    let Some(name) = name else {
+        return Ok(Vec::new());
+    };
+    let mut ops = Vec::new();
+    if !dir.exists() {
+        return Ok(ops);
+    }
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("读取 conf.d 失败: {}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
+        .collect();
+    files.sort();
+    for file in files {
+        let raw = fs::read_to_string(&file)
+            .with_context(|| format!("读取站点片段失败: {}", file.display()))?;
+        let Ok(mut parsed) = toml::from_str::<SiteFile>(&raw) else {
+            continue;
+        };
+        let before = parsed.site.len();
+        parsed.site.retain(|s| s.name != name);
+        if parsed.site.len() == before {
+            continue;
+        }
+        if parsed.site.is_empty() {
+            ops.push((file, None));
+            continue;
+        }
+        ops.push((
+            file,
+            Some(toml::to_string(&parsed).context("序列化站点片段失败")?),
+        ));
+    }
+    Ok(ops)
+}
+
+/// 提交文件操作并复核加载；任一步失败则恢复全部被改动的文件。
+fn commit_fragments(
+    config_path: &Path,
+    ops: Vec<(PathBuf, Option<String>)>,
+) -> Result<RuntimeConfig> {
+    if ops.is_empty() {
+        return load(config_path);
+    }
+    // 先快照，回滚依赖它。
+    let snapshot: Vec<(PathBuf, Option<Vec<u8>>)> = ops
+        .iter()
+        .map(|(path, _)| (path.clone(), fs::read(path).ok()))
+        .collect();
+
+    let dir = conf_dir(config_path);
+    fs::create_dir_all(&dir).with_context(|| format!("创建目录失败: {}", dir.display()))?;
+    for (path, content) in &ops {
+        match content {
+            None => {
+                if path.exists() {
+                    fs::remove_file(path)
+                        .with_context(|| format!("删除站点片段失败: {}", path.display()))?;
+                }
+                // 备份文件随站点一起删除，避免残留。
+                let _ = fs::remove_file(path.with_extension("toml.bak"));
+            }
+            Some(text) => {
+                // 备份原文件，便于人工回滚。
+                if path.exists() {
+                    let _ = fs::copy(path, path.with_extension("toml.bak"));
+                }
+                let tmp = path.with_extension("toml.tmp");
+                fs::write(&tmp, text)
+                    .with_context(|| format!("写入临时文件失败: {}", tmp.display()))?;
+                fs::rename(&tmp, path)
+                    .with_context(|| format!("替换站点片段失败: {}", path.display()))?;
+            }
+        }
+    }
+
+    match load(config_path) {
+        Ok(cfg) => Ok(cfg),
+        Err(e) => {
+            // 回滚全部改动，保证不半生效。
+            for (path, original) in snapshot {
+                match original {
+                    Some(bytes) => {
+                        let _ = fs::write(&path, bytes);
+                    }
+                    None => {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            Err(e.context("新站点配置校验失败，已回滚"))
+        }
+    }
+}
+
+/// 在文本层面替换 [lets_encrypt] 段的指定键（保留其余内容与注释）。
+fn patch_lets_encrypt(text: &str, settings: &AcmeSettings) -> Result<String> {
+    let entries = [
+        ("enabled", settings.enabled.to_string()),
+        ("email", toml_string(settings.email.trim())),
+        ("mode", toml_string(&settings.mode)),
+        ("renew_before_days", settings.renew_before_days.to_string()),
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut seen = [false; 4];
+    let mut found_section = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let is_header = trimmed.starts_with('[');
+        // 离开 [lets_encrypt] 段前，补齐缺失的键。
+        if in_section && is_header {
+            flush_missing(&mut out, &entries, &seen);
+            in_section = false;
+        }
+        if is_header && trimmed == "[lets_encrypt]" {
+            found_section = true;
+            in_section = true;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_section {
+            // 去掉行内注释后判断键名。
+            let code = trimmed.split('#').next().unwrap_or("").trim_end();
+            if let Some(index) = entries.iter().position(|(key, _)| {
+                code.strip_prefix(key)
+                    .map(|rest| rest.starts_with('=') || rest.starts_with(" ="))
+                    .unwrap_or(false)
+            }) {
+                seen[index] = true;
+                // 保留原有行尾注释。
+                let comment = trimmed
+                    .find('#')
+                    .map(|i| format!(" {}", &trimmed[i..]))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "{} = {}{}",
+                    entries[index].0, entries[index].1, comment
+                ));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    if in_section {
+        flush_missing(&mut out, &entries, &seen);
+    }
+    // 完全没有该段时追加一段。
+    if !found_section {
+        out.push(String::new());
+        out.push("[lets_encrypt]".to_string());
+        for (key, value) in &entries {
+            out.push(format!("{key} = {value}"));
+        }
+    }
+    Ok(out.join("\n") + "\n")
+}
+
+/// 把尚未出现的键追加到当前段末尾。
+fn flush_missing(out: &mut Vec<String>, entries: &[(&str, String)], seen: &[bool]) {
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if !seen[index] {
+            out.push(format!("{key} = {value}"));
+        }
+    }
+}
+
+/// 生成 TOML 基本字符串字面量（转义反斜杠与双引号）。
+fn toml_string(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// 默认 true 辅助函数（serde 默认值）。
 fn default_true() -> bool {
     true
 }
 
-impl RuntimeConfig {
-    /// 获取 HTTP 监听地址。
-    pub fn http_addr(&self) -> SocketAddr {
-        SocketAddr::from(([0, 0, 0, 0], self.main.ports.http))
-    }
-    /// 获取 HTTPS 监听地址。
-    pub fn https_addr(&self) -> SocketAddr {
-        SocketAddr::from(([0, 0, 0, 0], self.main.ports.https))
-    }
-}
-
 /// 加载并校验运行配置（主配置 + conf.d 片段）。
 pub fn load(path: &Path) -> Result<RuntimeConfig> {
     // 读取主配置文件。
-    let raw = fs::read_to_string(path).with_context(|| format!("读取配置文件失败: {}", path.display()))?;
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
     // 解析主配置 TOML。
     let main: MainConfig = toml::from_str(&raw).with_context(|| "解析 inlet.toml 失败")?;
     // 校验主配置。
@@ -262,18 +646,17 @@ pub fn load(path: &Path) -> Result<RuntimeConfig> {
     let sites = load_site_fragments(&base_dir.join("conf.d"))?;
     // 校验站点配置。
     validate_sites(&sites)?;
-    Ok(RuntimeConfig {
-        main,
-        sites,
-        base_dir,
-    })
+    Ok(RuntimeConfig { main, sites })
 }
 
 /// 校验主配置。
 fn validate_main(main: &MainConfig) -> Result<()> {
     // 版本号检查。
     if main.version != 1 {
-        return Err(anyhow!("不支持的配置版本: {}（当前仅支持 1）", main.version));
+        return Err(anyhow!(
+            "不支持的配置版本: {}（当前仅支持 1）",
+            main.version
+        ));
     }
     // 日志级别检查。
     let allowed_logs = ["off", "error", "warn", "info", "debug", "trace"];
@@ -284,17 +667,33 @@ fn validate_main(main: &MainConfig) -> Result<()> {
     main.admin
         .listen
         .parse::<SocketAddr>()
-        .with_context(|| "admin.listen 不是合法的监听地址（例如 0.0.0.0:88）")?;
+        .with_context(|| "admin.listen 不是合法的监听地址（例如 0.0.0.0:81）")?;
     // state.db 必须是 .nodb 文件路径。
     if !main.state.db.to_lowercase().ends_with(".nodb") {
         return Err(anyhow!("state.db 必须是 .nodb 文件路径"));
     }
     // gzip 默认值检查。
     validate_gzip_mode(&main.defaults.gzip).with_context(|| "defaults.gzip 不合法")?;
-    // lets_encrypt 模式检查。
-    let acme_modes = ["production", "staging"];
-    if !acme_modes.contains(&main.lets_encrypt.mode.as_str()) {
-        return Err(anyhow!("lets_encrypt.mode 不合法: {}", main.lets_encrypt.mode));
+    // lets_encrypt 校验。
+    validate_acme(&main.lets_encrypt)
+}
+
+/// 校验 ACME 配置（启用时必须提供合法邮箱，避免静默不生效）。
+fn validate_acme(acme: &LetsEncryptConfig) -> Result<()> {
+    let modes = ["production", "staging"];
+    if !modes.contains(&acme.mode.as_str()) {
+        return Err(anyhow!("lets_encrypt.mode 不合法: {}", acme.mode));
+    }
+    let email = acme.email.trim();
+    if email.is_empty() {
+        return if acme.enabled {
+            Err(anyhow!("lets_encrypt.enabled = true 时必须填写 email"))
+        } else {
+            Ok(())
+        };
+    }
+    if email.len() > 254 || !email.contains('@') || email.starts_with('@') || email.ends_with('@') {
+        return Err(anyhow!("lets_encrypt.email 不是合法邮箱: {}", email));
     }
     Ok(())
 }
@@ -316,8 +715,10 @@ fn load_site_fragments(conf_d: &Path) -> Result<Vec<SiteConfig>> {
     // 逐个解析并合并站点。
     let mut sites = Vec::new();
     for file in files {
-        let raw = fs::read_to_string(&file).with_context(|| format!("读取站点片段失败: {}", file.display()))?;
-        let parsed: SiteFile = toml::from_str(&raw).with_context(|| format!("解析站点片段失败: {}", file.display()))?;
+        let raw = fs::read_to_string(&file)
+            .with_context(|| format!("读取站点片段失败: {}", file.display()))?;
+        let parsed: SiteFile = toml::from_str(&raw)
+            .with_context(|| format!("解析站点片段失败: {}", file.display()))?;
         for site in parsed.site {
             // 记录来源信息可后续扩展；当前先保留站点本身。
             sites.push(site);
@@ -346,20 +747,32 @@ fn validate_site(site: &SiteConfig) -> Result<()> {
         return Err(anyhow!("site.name 不能为空"));
     }
     // host 规则必须且只能有一个。
-    let host_count = [site.match_rule.host.is_some(), site.match_rule.host_wildcard.is_some(), site.match_rule.host_regex.is_some()]
-        .into_iter()
-        .filter(|v| *v)
-        .count();
+    let host_count = [
+        site.match_rule.host.is_some(),
+        site.match_rule.host_wildcard.is_some(),
+        site.match_rule.host_regex.is_some(),
+    ]
+    .into_iter()
+    .filter(|v| *v)
+    .count();
     if host_count != 1 {
-        return Err(anyhow!("match.host / host_wildcard / host_regex 必须且只能填写一个"));
+        return Err(anyhow!(
+            "match.host / host_wildcard / host_regex 必须且只能填写一个"
+        ));
     }
     // path 规则最多一个；为空时默认前缀 "/"。
-    let path_count = [site.match_rule.path_prefix.is_some(), site.match_rule.path_wildcard.is_some(), site.match_rule.path_regex.is_some()]
-        .into_iter()
-        .filter(|v| *v)
-        .count();
+    let path_count = [
+        site.match_rule.path_prefix.is_some(),
+        site.match_rule.path_wildcard.is_some(),
+        site.match_rule.path_regex.is_some(),
+    ]
+    .into_iter()
+    .filter(|v| *v)
+    .count();
     if path_count > 1 {
-        return Err(anyhow!("match.path_prefix / path_wildcard / path_regex 最多填写一个"));
+        return Err(anyhow!(
+            "match.path_prefix / path_wildcard / path_regex 最多填写一个"
+        ));
     }
     // 校验正则可编译。
     if let Some(re) = &site.match_rule.host_regex {
@@ -368,15 +781,35 @@ fn validate_site(site: &SiteConfig) -> Result<()> {
     if let Some(re) = &site.match_rule.path_regex {
         Regex::new(re).with_context(|| "path_regex 不是合法正则")?;
     }
-    // 校验上游 URL（允许内置默认页）。
-    if site.to.url.trim() != "builtin:default" {
-        let upstream = site.to.url.parse::<hyper::Uri>().with_context(|| "site.to.url 不是合法 URL")?;
+    // 校验上游（单 url 或多 upstreams，至少一个）。
+    let targets = site.to.targets();
+    if targets.is_empty() {
+        return Err(anyhow!("site.to 必须提供 url 或 upstreams"));
+    }
+    if targets.len() > 1 && targets.iter().any(|t| t.url == "builtin:default") {
+        return Err(anyhow!("builtin:default 只能作为唯一上游"));
+    }
+    let mut seen = HashSet::new();
+    for target in &targets {
+        if target.weight == 0 {
+            return Err(anyhow!("upstreams.weight 必须 >= 1: {}", target.url));
+        }
+        if !seen.insert(target.url.clone()) {
+            return Err(anyhow!("上游地址重复: {}", target.url));
+        }
+        if target.url == "builtin:default" {
+            continue;
+        }
+        let upstream = target
+            .url
+            .parse::<hyper::Uri>()
+            .with_context(|| format!("上游地址不是合法 URL: {}", target.url))?;
         let scheme = upstream.scheme_str().unwrap_or_default();
         if scheme != "http" && scheme != "https" {
-            return Err(anyhow!("site.to.url 仅支持 http/https"));
+            return Err(anyhow!("上游仅支持 http/https: {}", target.url));
         }
         if upstream.host().is_none() {
-            return Err(anyhow!("site.to.url 缺少主机名"));
+            return Err(anyhow!("上游地址缺少主机名: {}", target.url));
         }
     }
     // 校验 https 模式。
@@ -384,10 +817,18 @@ fn validate_site(site: &SiteConfig) -> Result<()> {
     if !modes.contains(&site.https.mode.as_str()) {
         return Err(anyhow!("site.https.mode 不合法: {}", site.https.mode));
     }
-    if site.https.mode == "manual" {
-        if site.https.cert_name.as_deref().unwrap_or("").trim().is_empty() {
-            return Err(anyhow!("https.mode=manual 时必须提供 cert_name（证书需先导入 .nodb）"));
-        }
+    let manual_without_cert = site.https.mode == "manual"
+        && site
+            .https
+            .cert_name
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+    if manual_without_cert {
+        return Err(anyhow!(
+            "https.mode=manual 时必须提供 cert_name（证书需先导入 .nodb）"
+        ));
     }
     // 校验站点级 gzip。
     if let Some(gzip) = &site.options.gzip {
@@ -409,29 +850,39 @@ fn validate_gzip_mode(mode: &str) -> Result<()> {
 pub fn ensure_default_runtime_files(config_path: &Path) -> Result<()> {
     let base_dir = config_path
         .parent()
-        .map(|p| if p.as_os_str().is_empty() { Path::new(".") } else { p })
+        .map(|p| {
+            if p.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                p
+            }
+        })
         .unwrap_or(Path::new("."));
 
     // 先确保基础目录存在。
     if !base_dir.exists() {
-        fs::create_dir_all(base_dir).with_context(|| format!("创建配置目录失败: {}", base_dir.display()))?;
+        fs::create_dir_all(base_dir)
+            .with_context(|| format!("创建配置目录失败: {}", base_dir.display()))?;
     }
 
     // 自动生成 inlet.toml（仅当不存在）。
     if !config_path.exists() {
-        fs::write(config_path, default_main_config_toml()).with_context(|| format!("生成默认配置失败: {}", config_path.display()))?;
+        fs::write(config_path, default_main_config_toml())
+            .with_context(|| format!("生成默认配置失败: {}", config_path.display()))?;
     }
 
     // 自动生成 conf.d/00-default.toml（仅当 conf.d 中没有任何 toml 时）。
     let conf_dir = base_dir.join("conf.d");
-    fs::create_dir_all(&conf_dir).with_context(|| format!("创建 conf.d 失败: {}", conf_dir.display()))?;
+    fs::create_dir_all(&conf_dir)
+        .with_context(|| format!("创建 conf.d 失败: {}", conf_dir.display()))?;
     let default_site = conf_dir.join("00-default.toml");
     let has_any_toml = fs::read_dir(&conf_dir)
         .with_context(|| format!("读取 conf.d 失败: {}", conf_dir.display()))?
         .filter_map(|e| e.ok())
         .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("toml"));
     if !default_site.exists() && !has_any_toml {
-        fs::write(&default_site, default_site_toml()).with_context(|| format!("生成默认站点失败: {}", default_site.display()))?;
+        fs::write(&default_site, default_site_toml())
+            .with_context(|| format!("生成默认站点失败: {}", default_site.display()))?;
     }
 
     // 自动创建默认数据目录（与默认配置一致）。
@@ -452,15 +903,14 @@ data_dir = "./.inlet-data"
 log = "info"
 
 [ports]
-# 生产默认监听 80/443；管理面板默认 88
+# 生产默认监听 80/443
 http = 80
 https = 443
-admin = 88
 
 [admin]
 enabled = true
-# 管理面板默认监听 0.0.0.0:88；未初始化管理员前会被锁定
-listen = "0.0.0.0:88"
+# 管理面板默认监听 0.0.0.0:81；端口被占用则启动失败；未初始化管理员前会被锁定
+listen = "0.0.0.0:81"
 allow_first_setup = true
 # 对外暴露时建议通过 HTTPS 访问面板（可由 Inlet 站点反代）
 require_https = false
@@ -515,4 +965,92 @@ websocket = true
 gzip = "auto"
 forward_headers = true
 "#
+}
+
+/// 把 `host:port` 之类的简写规范化为完整上游 URL（缺协议补 http://，去尾部斜杠）。
+pub fn normalize_upstream_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let with_scheme = if trimmed.contains("://") || trimmed.starts_with("builtin:") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    with_scheme.trim_end_matches('/').to_string()
+}
+
+/// 由域名派生站点名（`hub.gaomia.site` -> `hub-gaomia-site`）。
+pub fn site_name_from_host(host: &str) -> String {
+    let slug: String = host
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "site".to_string()
+    } else {
+        slug
+    }
+}
+
+/// 判断证书域名是否覆盖给定主机名（精确匹配，或 `*.父域` 覆盖下一级子域）。
+pub fn cert_covers_domain(cert_domain: &str, host: &str) -> bool {
+    let cert_domain = cert_domain.trim().to_lowercase();
+    let host = host.trim().to_lowercase();
+    if cert_domain == host {
+        return true;
+    }
+    let Some(parent) = cert_domain.strip_prefix("*.") else {
+        return false;
+    };
+    let Some(prefix) = host.strip_suffix(parent) else {
+        return false;
+    };
+    // 通配符只覆盖一级：剩余部分必须是 "xxx."。
+    prefix
+        .strip_suffix('.')
+        .is_some_and(|label| !label.is_empty() && !label.contains('.'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 上游简写应自动补齐协议。
+    #[test]
+    fn normalizes_upstream_url() {
+        assert_eq!(
+            normalize_upstream_url("111.111.111.111:90"),
+            "http://111.111.111.111:90"
+        );
+        assert_eq!(normalize_upstream_url("example.com"), "http://example.com");
+        assert_eq!(
+            normalize_upstream_url(" https://a.b:443/ "),
+            "https://a.b:443"
+        );
+        assert_eq!(normalize_upstream_url("builtin:default"), "builtin:default");
+        assert_eq!(normalize_upstream_url("   "), "");
+    }
+
+    /// 域名派生名唯一且安全。
+    #[test]
+    fn derives_site_name() {
+        assert_eq!(site_name_from_host("hub.gaomia.site"), "hub-gaomia-site");
+        assert_eq!(site_name_from_host("A.B.com"), "a-b-com");
+        assert_eq!(site_name_from_host("..."), "site");
+    }
+
+    /// 证书覆盖判定：精确、通配一级、通配不覆盖多级。
+    #[test]
+    fn matches_cert_domain() {
+        assert!(cert_covers_domain("test.gaomia.site", "test.gaomia.site"));
+        assert!(cert_covers_domain("*.gaomia.site", "hub.gaomia.site"));
+        assert!(!cert_covers_domain("*.gaomia.site", "a.b.gaomia.site"));
+        assert!(!cert_covers_domain("*.gaomia.site", "gaomia.site"));
+        assert!(!cert_covers_domain("other.site", "hub.gaomia.site"));
+    }
 }

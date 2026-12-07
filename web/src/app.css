@@ -1,0 +1,271 @@
+@import "tailwindcss";
+
+/* 暗色走 class 策略：<html class="dark"> */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Tabler 设计语言：浅灰底、白色实边卡片、4px 圆角、无渐变与毛玻璃。 */
+:root {
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --ink: #182433;
+  --muted: #6c7a91;
+  --primary: #206bc4;
+  --primary-hover: #1a569d;
+  --soft: #e8f0fb;
+  --line: #e6e7e9;
+  --line-strong: #d7dae0;
+  --ok: #2fb344;
+  --warn: #f59f00;
+  --bad: #d63939;
+}
+
+.dark {
+  --bg: #182433;
+  --surface: #1f2a3a;
+  --ink: #e6e8eb;
+  --muted: #8a97a8;
+  --primary: #4f8fd6;
+  --primary-hover: #6aa2e0;
+  --soft: rgba(79, 143, 214, 0.16);
+  --line: #2a3446;
+  --line-strong: #38455a;
+  --ok: #4bc46a;
+  --warn: #f6b95a;
+  --bad: #e86a6a;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-primary: var(--primary);
+  --color-primary-hover: var(--primary-hover);
+  --color-soft: var(--soft);
+  --color-line: var(--line);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --radius-card: 4px;
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  html {
+    background: var(--bg);
+    color-scheme: light;
+  }
+  html.dark {
+    color-scheme: dark;
+  }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 1px;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--primary) 24%, transparent);
+  }
+}
+
+@layer components {
+  /* 卡片：白底 + 1px 实线，Tabler 的核心视觉单位。 */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-card);
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--line);
+    font-weight: 600;
+  }
+  .muted {
+    color: var(--muted);
+  }
+  .num {
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 表单控件 */
+  .field {
+    width: 100%;
+    padding: 6px 10px;
+    border-radius: var(--radius-card);
+    background: var(--surface);
+    border: 1px solid var(--line-strong);
+    color: var(--ink);
+    font: inherit;
+    transition: border-color 120ms ease, box-shadow 120ms ease;
+  }
+  .field::placeholder {
+    color: var(--muted);
+  }
+  .field:focus {
+    border-color: var(--primary);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 18%, transparent);
+    outline: none;
+  }
+  .label {
+    display: block;
+    margin-bottom: 4px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+
+  /* 按钮：主色实心 / 白底描边 / 危险 */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 14px;
+    border-radius: var(--radius-card);
+    border: 1px solid var(--primary);
+    background: var(--primary);
+    color: #fff;
+    font: inherit;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .btn:hover {
+    background: var(--primary-hover);
+    border-color: var(--primary-hover);
+  }
+  .btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+  .btn-ghost {
+    background: var(--surface);
+    color: var(--ink);
+    border-color: var(--line-strong);
+  }
+  .btn-ghost:hover {
+    background: color-mix(in oklab, var(--ink) 6%, var(--surface));
+    border-color: var(--line-strong);
+  }
+  .btn-danger {
+    background: var(--surface);
+    color: var(--bad);
+    border-color: var(--line-strong);
+  }
+  .btn-danger:hover {
+    background: color-mix(in oklab, var(--bad) 12%, var(--surface));
+    border-color: color-mix(in oklab, var(--bad) 40%, var(--line));
+  }
+  .btn-sm {
+    padding: 3px 10px;
+    font-size: 13px;
+  }
+
+  /* 徽标：淡色药丸，替代圆点+文字表达状态 */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 8px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 20px;
+    background: var(--soft);
+    color: var(--primary);
+    white-space: nowrap;
+  }
+  .badge-ok {
+    background: color-mix(in oklab, var(--ok) 14%, transparent);
+    color: color-mix(in oklab, var(--ok) 78%, var(--ink));
+  }
+  .badge-warn {
+    background: color-mix(in oklab, var(--warn) 18%, transparent);
+    color: color-mix(in oklab, var(--warn) 70%, var(--ink));
+  }
+  .badge-bad {
+    background: color-mix(in oklab, var(--bad) 14%, transparent);
+    color: color-mix(in oklab, var(--bad) 82%, var(--ink));
+  }
+  .badge-neutral {
+    background: color-mix(in oklab, var(--muted) 14%, transparent);
+    color: var(--muted);
+  }
+
+  /* 紧凑表格 */
+  .table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 14px;
+  }
+  .table thead th {
+    padding: 8px 16px;
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+    border-bottom: 1px solid var(--line);
+  }
+  .table tbody td {
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: middle;
+  }
+  .table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  .table tbody tr:hover {
+    background: color-mix(in oklab, var(--ink) 3%, transparent);
+  }
+
+  /* 侧边栏条目 */
+  .sidebar-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px;
+    margin: 1px 8px;
+    border-radius: var(--radius-card);
+    color: var(--muted);
+    font-weight: 500;
+    position: relative;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+  .sidebar-item:hover {
+    background: color-mix(in oklab, var(--ink) 5%, transparent);
+    color: var(--ink);
+  }
+  .sidebar-item.active {
+    background: var(--soft);
+    color: var(--primary);
+  }
+  .sidebar-item.active::before {
+    content: "";
+    position: absolute;
+    left: -8px;
+    top: 6px;
+    bottom: 6px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--primary);
+  }
+}

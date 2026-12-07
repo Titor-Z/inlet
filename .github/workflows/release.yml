@@ -42,6 +42,17 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build web (SPA 需先构建再由 rust-embed 内嵌)
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
       - name: Build
         shell: bash
         run: |
@@ -60,13 +71,15 @@ jobs:
           version="${GITHUB_REF_NAME:-dev}"
           name="inlet-${version}-${{ matrix.target }}"
           mkdir -p dist
+          # 附带部署物料（systemd 单元、备份脚本、部署说明）。
+          cp -r deploy dist/deploy
           if [ "${{ matrix.archive }}" = "zip" ]; then
             cp "target/${{ matrix.target }}/release/inlet.exe" dist/inlet.exe
-            (cd dist && 7z a "../${name}.zip" inlet.exe)
+            (cd dist && 7z a "../${name}.zip" inlet.exe deploy)
           else
             cp "target/${{ matrix.target }}/release/inlet" dist/inlet
             chmod +x dist/inlet
-            (cd dist && tar czf "../${name}.tar.gz" inlet)
+            (cd dist && tar czf "../${name}.tar.gz" inlet deploy)
           fi
 
       - name: Upload artifact
