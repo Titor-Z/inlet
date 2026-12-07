@@ -144,7 +144,7 @@ pub async fn run(
                         match acceptor.accept(stream).await {
                             Ok(tls_stream) => {
                                 if let Err(e) = serve_tls_conn(tls_stream, peer, st).await {
-                                    error!("HTTPS 连接处理失败({peer}): {e:#}");
+                                    log_connection_error(peer, &e, true);
                                 }
                             }
                             Err(e) => log_handshake_error(peer, &e, resolver.has_cert()),
@@ -180,14 +180,18 @@ pub async fn run(
         tokio::spawn(async move {
             if let Err(e) = serve_conn(stream, peer, state).await {
                 // 连接级错误记录后继续服务其他连接。
-                error!("代理连接处理失败({peer}): {e:#}");
+                log_connection_error(peer, &e, false);
             }
         });
     }
 }
 
 /// 处理单个 TCP 连接（HTTP/1.1）。
-async fn serve_conn(stream: TcpStream, peer: SocketAddr, state: ProxyState) -> Result<()> {
+async fn serve_conn(
+    stream: TcpStream,
+    peer: SocketAddr,
+    state: ProxyState,
+) -> std::result::Result<(), hyper::Error> {
     let io = TokioIo::new(stream);
     let service = service_fn(move |req| {
         let state = state.clone();
@@ -199,8 +203,7 @@ async fn serve_conn(stream: TcpStream, peer: SocketAddr, state: ProxyState) -> R
         .title_case_headers(false)
         .serve_connection(io, service)
         .with_upgrades()
-        .await
-        .context("HTTP 连接处理失败")?;
+        .await?;
     Ok(())
 }
 
@@ -209,7 +212,7 @@ async fn serve_tls_conn(
     stream: tokio_rustls::server::TlsStream<TcpStream>,
     peer: SocketAddr,
     state: ProxyState,
-) -> Result<()> {
+) -> std::result::Result<(), hyper::Error> {
     let io = TokioIo::new(stream);
     let service = service_fn(move |req| {
         let state = state.clone();
@@ -220,8 +223,7 @@ async fn serve_tls_conn(
         .title_case_headers(false)
         .serve_connection(io, service)
         .with_upgrades()
-        .await
-        .context("HTTPS 连接处理失败")?;
+        .await?;
     Ok(())
 }
 
@@ -972,14 +974,83 @@ fn bound_text(listener: &TcpListener) -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
-/// 按错误严重程度记录 TLS 握手失败，避免无证书/扫描器场景刷屏。
-fn log_handshake_error(peer: SocketAddr, err: &std::io::Error, has_cert: bool) {
+/// 连接故障归因（只依据错误本身，不做推测）。
+#[derive(Debug, PartialEq, Eq)]
+enum ConnFault {
+    /// 客户端在握手/请求/响应途中主动断开。
+    ClientAborted,
+    /// 客户端 TLS 能力与当前配置不兼容（rustls 明确报错）。
+    ClientIncompatible,
+    /// 未能为该连接选出证书（SNI 没有对应证书）。
+    NoCertResolved,
+    /// 其它未归类错误。
+    Other,
+}
+
+/// 判定 io 错误是否属于客户端主动断开。
+fn classify_io_error(err: &std::io::Error) -> ConnFault {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::UnexpectedEof
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::BrokenPipe => return ConnFault::ClientAborted,
+        _ => {}
+    }
+    // rustls 的判定文案是事实来源，直接据此归类。
     let msg = format!("{err:#}");
-    // 无证书时握手必然失败；客户端缺少签名算法扩展属于对端不兼容，均降为 debug。
-    if !has_cert || msg.contains("peer is incompatible") {
-        tracing::debug!("TLS 握手失败({peer}): {msg}");
-    } else {
-        error!("TLS 握手失败({peer}): {msg}");
+    if msg.contains("peer is incompatible") {
+        return ConnFault::ClientIncompatible;
+    }
+    if msg.contains("no server certificate chain resolved") {
+        return ConnFault::NoCertResolved;
+    }
+    ConnFault::Other
+}
+
+/// 判定 hyper 连接错误是否属于客户端主动断开。
+fn classify_hyper_error(err: &hyper::Error) -> ConnFault {
+    if err.is_incomplete_message() || err.is_closed() || err.is_canceled() {
+        return ConnFault::ClientAborted;
+    }
+    if let Some(io) =
+        std::error::Error::source(err).and_then(|e| e.downcast_ref::<std::io::Error>())
+    {
+        return classify_io_error(io);
+    }
+    ConnFault::Other
+}
+
+/// 记录 TLS 握手失败：客户端断开/不兼容为 INFO，无法选出证书与其它错误为 WARN。
+fn log_handshake_error(peer: SocketAddr, err: &std::io::Error, has_cert: bool) {
+    match classify_io_error(err) {
+        ConnFault::ClientAborted => info!("客户端在 TLS 握手期间断开 peer={peer}"),
+        ConnFault::ClientIncompatible => info!("客户端与当前 TLS 配置不兼容 peer={peer}"),
+        ConnFault::NoCertResolved => warn!(
+            "TLS 握手失败：未能为该连接选出证书（检查站点域名与证书绑定） peer={peer} err={err}"
+        ),
+        ConnFault::Other => {
+            if has_cert {
+                warn!("TLS 握手失败 peer={peer} err={err}");
+            } else {
+                warn!("TLS 握手失败：当前没有任何可用证书 peer={peer} err={err}");
+            }
+        }
+    }
+}
+
+/// 记录连接级错误：客户端断开为 INFO，其余为 ERROR。
+fn log_connection_error(peer: SocketAddr, err: &hyper::Error, is_tls: bool) {
+    let label = if is_tls { "HTTPS" } else { "HTTP" };
+    match classify_hyper_error(err) {
+        ConnFault::ClientAborted => {
+            if err.is_incomplete_message() {
+                info!("客户端未发送完整 {label} 请求即断开 peer={peer}");
+            } else {
+                info!("客户端在响应完成前断开 peer={peer}");
+            }
+        }
+        _ => error!("{label} 请求处理失败 peer={peer} err={err}"),
     }
 }
 
@@ -1142,6 +1213,43 @@ mod tests {
             .expect("不应启动失败");
         assert!(!runtime.cert_resolver.has_cert());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 客户端主动断开应按事实归类，不能被当作服务端错误。
+    #[test]
+    fn classifies_client_abort() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            classify_io_error(&Error::from(ErrorKind::UnexpectedEof)),
+            ConnFault::ClientAborted
+        );
+        assert_eq!(
+            classify_io_error(&Error::from(ErrorKind::ConnectionReset)),
+            ConnFault::ClientAborted
+        );
+        assert_eq!(
+            classify_io_error(&Error::from(ErrorKind::BrokenPipe)),
+            ConnFault::ClientAborted
+        );
+    }
+
+    /// rustls 的两种判定文案要各自归类，不能混为一谈。
+    #[test]
+    fn classifies_rustls_messages() {
+        assert_eq!(
+            classify_io_error(&std::io::Error::other("peer is incompatible")),
+            ConnFault::ClientIncompatible
+        );
+        assert_eq!(
+            classify_io_error(&std::io::Error::other(
+                "no server certificate chain resolved"
+            )),
+            ConnFault::NoCertResolved
+        );
+        assert_eq!(
+            classify_io_error(&std::io::Error::other("boom")),
+            ConnFault::Other
+        );
     }
 
     /// 精确 host 站点必须优先于 `*` 兜底站点（顺序无关）。
