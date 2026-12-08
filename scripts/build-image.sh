@@ -39,9 +39,10 @@ done
 IFS=',' read -ra PLATFORM_LIST <<< "$PLATFORMS"
 
 # 单平台：docker build 直接用本地镜像层，无需 buildx builder。
+# --network host 用于访问 git 依赖（Cargo.lock 里的 git 源），容器内网络常受限。
 if [ "${#PLATFORM_LIST[@]}" -eq 1 ]; then
   echo "构建 ${PLATFORM_LIST[0]} -> 本地镜像 ${TAG}:${VERSION} / ${TAG}:latest"
-  docker build -t "${TAG}:${VERSION}" -t "${TAG}:latest" \
+  docker build --network host -t "${TAG}:${VERSION}" -t "${TAG}:latest" \
     $( [ "${PLATFORM_LIST[0]}" = "linux/amd64" ] || echo "--platform ${PLATFORM_LIST[0]}" ) .
 else
   docker buildx version >/dev/null 2>&1 || { echo "缺少 docker buildx，多平台构建需要 buildx 插件" >&2; exit 1; }
