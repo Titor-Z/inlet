@@ -153,10 +153,21 @@ sudo systemctl start inlet
 
 镜像基于 Alpine，单二进制 + 最小运行时，容器内以非 root 用户 `inlet`（uid 1000）运行。镜像自带主配置 `deploy/docker/inlet.toml`（80/443/81，数据落在 `/var/lib/inlet`）与 `conf.d` 示例。
 
-### 构建
+### 拉取发布镜像
+
+打 tag 时 GitHub Actions 自动构建并推送多架构镜像（linux/amd64、linux/arm64）：
 
 ```bash
-# 仓库根目录
+docker pull ghcr.io/titor-z/inlet:0.4.0
+# 或始终跟最新发布
+docker pull ghcr.io/titor-z/inlet:latest
+```
+
+若提示无权限，到 GitHub 仓库 Packages 里把 `inlet` 镜像可见性改为 public。
+
+### 本地构建（仓库根目录）
+
+```bash
 docker build -t inlet:0.4.0 .
 ```
 
