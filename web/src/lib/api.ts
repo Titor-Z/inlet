@@ -186,6 +186,7 @@ export interface PanelStatus {
 /** 当前会话信息。 */
 export interface MeResponse {
   initialized: boolean;
+  version: string;
   user: { username: string; role: string; csrf: string } | null;
 }
 

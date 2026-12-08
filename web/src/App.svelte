@@ -59,7 +59,7 @@
       <div class="flex h-14 items-center gap-2 px-5">
         <Radio size={18} class="text-[var(--primary)]" />
         <span class="text-base font-semibold tracking-tight">Inlet</span>
-        <span class="badge badge-neutral ml-auto">v0.3</span>
+        <span class="badge badge-neutral ml-auto">v{session.version}</span>
       </div>
       <nav class="flex-1 py-2">
         {#each items as item (item.href)}

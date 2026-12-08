@@ -12,6 +12,8 @@ class SessionStore {
   ready = $state(false);
   /** 是否已完成管理员初始化。 */
   initialized = $state(false);
+  /** 后端版本号（服务端单一来源，未登录也可读）。 */
+  version = $state("");
   /** 当前用户（null 表示未登录）。 */
   user = $state<User | null>(null);
   /** 最近一次失败原因。 */
@@ -32,6 +34,7 @@ class SessionStore {
     try {
       const me = await api.get<MeResponse>("/auth/me");
       this.initialized = me.initialized;
+      this.version = me.version;
       this.user = me.user ? { username: me.user.username, role: me.user.role } : null;
       setCsrf(me.user?.csrf ?? "");
     } finally {

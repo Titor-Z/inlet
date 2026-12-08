@@ -849,6 +849,7 @@ async fn auth_me(State(state): State<AdminState>, headers: HeaderMap) -> Respons
     };
     ok_body(json!({
         "initialized": initialized,
+        "version": env!("CARGO_PKG_VERSION"),
         "user": session.as_ref().map(|s| json!({
             "username": s.username,
             "role": s.role,
