@@ -1,0 +1,26 @@
+services:
+  inlet:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: inlet:latest
+    container_name: inlet
+    restart: unless-stopped
+    # 容器内以非 root 运行，绑定 80/443 需要这一项能力。
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "80:80"
+      - "443:443"
+      # 面板对外暴露，便于公网初始化和日常管理。
+      - "81:81"
+    volumes:
+      # 状态库 / 证书 / ACME 账号（命名卷，由容器初始化为 inlet 所有）。
+      - inlet-data:/var/lib/inlet
+      # 主配置 + 站点目录（bind 挂载，改完重启容器生效）。
+      - ./config:/opt/inlet
+    environment:
+      - TZ=Asia/Shanghai
+
+volumes:
+  inlet-data:

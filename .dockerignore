@@ -1,0 +1,15 @@
+# 构建上下文裁剪：只保留编译所需内容。
+.git
+.github
+target
+web/node_modules
+web/dist
+.inlet-data
+docs
+AGENTS.md
+CHANGELOG.md
+*.nodb
+inlet.local.toml
+inlet.test-*.toml
+conf.d/*test*.toml
+tmp

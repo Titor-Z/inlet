@@ -77,7 +77,7 @@ sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
 ```
 
-面板端口 `81` 不要对公网开放。要远程使用面板，推荐建一个 HTTPS 站点反代到面板：
+面板端口 `81` 可直接对外，首次部署用它完成管理员初始化；若想换成 HTTPS 面板，建一个站点反代到面板：
 
 ```toml
 [[site]]
@@ -148,3 +148,56 @@ sudo systemctl start inlet
 | 日志报「证书尚未签发，跳过 SNI 绑定」 | 正常中间态：签发成功后自动热加载，无需重启 |
 | 大文件/克隆很慢且内存上涨 | 确认使用的是支持流式转发的版本；`./scripts/stream-smoke.sh` 可自检 |
 | 面板登录后被踢 | 会话存于 `.nodb`；恢复备份或重启后需重新登录 |
+
+## 9. Docker 部署
+
+镜像基于 Alpine，单二进制 + 最小运行时，容器内以非 root 用户 `inlet`（uid 1000）运行。镜像自带主配置 `deploy/docker/inlet.toml`（80/443/81，数据落在 `/var/lib/inlet`）与 `conf.d` 示例。
+
+### 构建
+
+```bash
+# 仓库根目录
+docker build -t inlet:0.4.0 .
+```
+
+构建分三段：bun 编译前端 → rust(musl) 编译二进制（前端 `rust-embed` 内嵌）→ alpine 运行镜像。
+
+### 直接运行
+
+```bash
+mkdir -p /srv/inlet/config /srv/inlet/data
+cp deploy/docker/inlet.toml /srv/inlet/config/
+cp -r deploy/docker/conf.d /srv/inlet/config/
+sudo chown -R 1000:1000 /srv/inlet/config
+
+docker run -d --name inlet \
+  --restart unless-stopped \
+  --cap-add NET_BIND_SERVICE \
+  -p 80:80 -p 443:443 -p 81:81 \
+  -v /srv/inlet/data:/var/lib/inlet \
+  -v /srv/inlet/config:/opt/inlet \
+  inlet:0.4.0
+```
+
+### docker compose
+
+```bash
+cd deploy/docker
+mkdir -p config data
+cp inlet.toml config/
+cp -r conf.d config/
+sudo chown -R 1000:1000 config
+docker compose up -d --build
+```
+
+### 要点
+
+- `--cap-add NET_BIND_SERVICE`：容器内非 root 用户绑定 80/443 必须。不想授权就改配置用 8080/8443 再由外部反代。
+- 挂载分工：`/var/lib/inlet` 放状态库与证书（命名卷），`/opt/inlet` 放主配置与 `conf.d`（bind 挂载，便于手改与 git 管理）。
+- 面板改设置会写 `/opt/inlet/inlet.toml`，所以该目录对 uid 1000 必须可写；否则面板保存报错。
+- 面板 81 直接对外暴露：第一次部署就能在公网 `http://服务器:81` 完成管理员初始化。初始化后建议把 `[admin] allow_first_setup` 改为 `false`，并设置强密码；面板自带登录限速（默认 5 次 / 10 分钟锁定 15 分钟）。
+- 想要 HTTPS 面板：加一个 `panel.example.com` 站点反代到 `http://127.0.0.1:81`，并把 `[admin] require_https` 打开；此处是可选加固，不是使用前提。
+- 初始化管理员：`docker exec -it inlet inlet init-admin -c /opt/inlet/inlet.toml --username admin --password '...'`，或首次打开面板走初始化页。
+- 升级：`docker build -t inlet:新版本 .` 后 `docker compose up -d`；状态库在卷里不会丢。
+- 备份：直接备份挂载目录与命名卷，内容仍是三样：`inlet.toml`、`conf.d/*.toml`、`inlet.nodb`。
+- 与 systemd 部署二选一：Docker 部署不需要 `deploy/inlet.service` 与宿主机建用户。
