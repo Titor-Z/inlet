@@ -1,7 +1,8 @@
 services:
   inlet:
     build:
-      context: ../..
+      # 构建上下文为仓库根目录，构建期间需要 web/ 与 src/。
+      context: .
       dockerfile: Dockerfile
     image: inlet:latest
     container_name: inlet
@@ -17,7 +18,7 @@ services:
     volumes:
       # 状态库 / 证书 / ACME 账号（命名卷，由容器初始化为 inlet 所有）。
       - inlet-data:/var/lib/inlet
-      # 主配置 + 站点目录（bind 挂载，改完重启容器生效）。
+      # 主配置 + 站点目录（bind 挂载，自备配置，改完重启容器生效）。
       - ./config:/opt/inlet
     environment:
       - TZ=Asia/Shanghai
