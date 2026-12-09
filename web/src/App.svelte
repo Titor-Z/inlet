@@ -38,9 +38,6 @@
     return hit ? hit.href : "/";
   });
 
-  /** 页头标题。 */
-  const title = $derived(nav.find((n) => n.href === view)?.label ?? "总览");
-
   // 认证完成后把 /login、/setup 与未知路径归位到总览。
   $effect(() => {
     if (session.user && !items.some((n) => n.href === router.path)) router.replace("/");
@@ -54,30 +51,26 @@
 {:else if view === "setup" || view === "login"}
   <Auth mode={view} />
 {:else}
-  <div class="flex min-h-screen">
-    <aside class="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-[var(--line)] bg-[var(--surface)] md:flex">
-      <div class="flex h-14 items-center gap-2 px-5">
-        <Radio size={18} class="text-[var(--primary)]" />
-        <span class="text-base font-semibold tracking-tight">Inlet</span>
-        <span class="badge badge-neutral ml-auto">v{session.version}</span>
-      </div>
-      <nav class="flex-1 py-2">
-        {#each items as item (item.href)}
-          <a href={item.href} class="sidebar-item" class:active={view === item.href}>
-            <item.icon size={16} />
-            {item.label}
-          </a>
-        {/each}
-      </nav>
-      <div class="muted border-t border-[var(--line)] px-5 py-3 text-xs">{session.user?.username}</div>
-    </aside>
+  <div class="flex min-h-screen flex-col">
+    <header class="sticky top-0 z-10 border-b border-[var(--line)] bg-[var(--surface)]">
+      <div class="flex h-14 items-center gap-3 px-4 md:px-6">
+        <a href="/" class="flex items-center gap-2">
+          <Radio size={18} class="text-[var(--primary)]" />
+          <span class="text-base font-semibold tracking-[0.08em]">INLET</span>
+        </a>
+        <span class="badge badge-neutral">v{session.version}</span>
 
-    <div class="flex min-w-0 flex-1 flex-col">
-      <header class="sticky top-0 z-10 flex h-14 items-center justify-between gap-3 border-b border-[var(--line)] bg-[var(--surface)] px-4 md:px-6">
-        <div class="flex items-center gap-3">
-          <span class="text-base font-semibold">{title}</span>
-        </div>
-        <div class="flex items-center gap-1.5">
+        <nav class="hidden flex-1 items-center gap-1 md:flex">
+          {#each items as item (item.href)}
+            <a href={item.href} class="nav-item" class:active={view === item.href}>
+              <item.icon size={16} />
+              {item.label}
+            </a>
+          {/each}
+        </nav>
+
+        <div class="ml-auto flex items-center gap-1.5 md:ml-0">
+          <span class="muted hidden text-xs lg:block">{session.user?.username}</span>
           <button class="btn btn-ghost btn-sm" type="button" onclick={() => theme.toggle()} title="切换主题">
             {#if theme.dark}<Sun size={15} />{:else}<Moon size={15} />{/if}
           </button>
@@ -86,38 +79,32 @@
             退出
           </button>
         </div>
-      </header>
+      </div>
 
-      <nav class="flex gap-1 overflow-x-auto border-b border-[var(--line)] bg-[var(--surface)] px-2 py-2 md:hidden">
+      <nav class="flex gap-1 overflow-x-auto px-2 pb-2 md:hidden">
         {#each items as item (item.href)}
-          <a
-            href={item.href}
-            class="flex items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium whitespace-nowrap"
-            class:bg-[var(--soft)]={view === item.href}
-            class:text-[var(--primary)]={view === item.href}
-            class:muted={view !== item.href}
-          >
+          <a href={item.href} class="nav-item" class:active={view === item.href}>
             <item.icon size={15} />
             {item.label}
           </a>
         {/each}
       </nav>
+    </header>
 
-      <main class="flex-1 p-4 md:p-6">
-        {#if view === "/sites"}
-          <Sites />
-        {:else if view === "/certs"}
-          <Certs />
-        {:else if view === "/audits"}
-          <Audits />
-        {:else if view === "/users"}
-          <UsersView />
-        {:else if view === "/settings"}
-          <SettingsView />
-        {:else}
-          <Dashboard />
-        {/if}
-      </main>
-    </div>
+    <main class="flex-1 p-4 md:p-6">
+      {#if view === "/sites"}
+        <Sites />
+      {:else if view === "/certs"}
+        <Certs />
+      {:else if view === "/audits"}
+        <Audits />
+      {:else if view === "/users"}
+        <UsersView />
+      {:else if view === "/settings"}
+        <SettingsView />
+      {:else}
+        <Dashboard />
+      {/if}
+    </main>
   </div>
 {/if}

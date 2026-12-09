@@ -189,7 +189,7 @@
       {/if}
     </div>
 
-    <div class="card overflow-hidden">
+    <div class="card overflow-x-auto">
       <table class="table">
         <thead>
           <tr>
@@ -294,8 +294,8 @@
                   <div class="flex items-center gap-2">
                     <input class="field flex-1" bind:value={upstream.url} placeholder="http://127.0.0.1:3000" />
                     <input class="field w-16" type="number" min="1" bind:value={upstream.weight} title="权重" />
-                    <label class="muted flex items-center gap-1 text-xs">
-                      <input type="checkbox" bind:checked={upstream.backup} />
+                    <label class="check-row muted text-xs">
+                      <input class="check" type="checkbox" bind:checked={upstream.backup} />
                       备份
                     </label>
                     <button class="btn btn-danger btn-sm" type="button" onclick={() => dropUpstream(index)} aria-label="删除上游">
@@ -325,8 +325,8 @@
                 </select>
               {/if}
             </label>
-            <label class="flex items-center gap-2 text-sm">
-              <input type="checkbox" bind:checked={form.redirect_http} />
+            <label class="check-row text-sm">
+              <input class="check" type="checkbox" bind:checked={form.redirect_http} />
               HTTP 自动跳转 HTTPS
             </label>
           {:else if form.https_mode === "off"}
@@ -343,7 +343,7 @@
           </button>
 
           {#if advanced}
-            <div class="space-y-4 rounded border border-[var(--line)] p-3">
+            <div class="space-y-4 rounded-[var(--radius-card)] border border-[var(--line)] p-3">
               <div class="grid gap-3 sm:grid-cols-2">
                 <label class="block">
                   <span class="label">gzip</span>
@@ -353,14 +353,14 @@
                     <option value="off">off</option>
                   </select>
                 </label>
-                <label class="flex items-end gap-2 pb-2 text-sm">
-                  <input type="checkbox" bind:checked={form.websocket} />
+                <label class="check-row pb-2 text-sm">
+                  <input class="check" type="checkbox" bind:checked={form.websocket} />
                   WebSocket
                 </label>
               </div>
               <div class="flex flex-wrap gap-4 text-sm">
-                <label class="flex items-center gap-2">
-                  <input type="checkbox" bind:checked={form.enabled} />
+                <label class="check-row text-sm">
+                  <input class="check" type="checkbox" bind:checked={form.enabled} />
                   启用
                 </label>
                 {#if form.upstreams.length === 0}

@@ -20,7 +20,7 @@
   <form class="card w-full max-w-[360px] space-y-4 p-6" onsubmit={submit}>
     <div class="flex items-center gap-2">
       <Radio size={18} class="text-[var(--primary)]" />
-      <span class="text-base font-semibold">Inlet</span>
+      <span class="text-base font-semibold tracking-[0.08em]">INLET</span>
       <span class="muted ml-auto text-xs">{mode === "setup" ? "初始化" : "登录"}</span>
     </div>
 

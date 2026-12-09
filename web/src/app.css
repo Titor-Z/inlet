@@ -3,50 +3,65 @@
 /* 暗色走 class 策略：<html class="dark"> */
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Tabler 设计语言：浅灰底、白色实边卡片、4px 圆角、无渐变与毛玻璃。 */
+/* 藏青主干 + 扁平形态：无渐变、无阴影，层次靠 canvas→surface→surface-2 的明度差。完整令牌见 docs/DESIGN.md。 */
 :root {
-  --bg: #f5f7fb;
+  --bg: #f5f7fa;
   --surface: #ffffff;
-  --ink: #182433;
-  --muted: #6c7a91;
-  --primary: #206bc4;
-  --primary-hover: #1a569d;
-  --soft: #e8f0fb;
-  --line: #e6e7e9;
-  --line-strong: #d7dae0;
-  --ok: #2fb344;
-  --warn: #f59f00;
-  --bad: #d63939;
+  --surface-2: #edf1f7;
+  --ink: #16202e;
+  --muted: #5a6a7e;
+  --on-primary: #ffffff;
+  --primary: #2e4e7e;
+  --primary-hover: #26416a;
+  --soft: #e6ebf4;
+  --line: #e1e7ef;
+  --line-strong: #7a8ca6;
+  --ok: #157f4b;
+  --warn: #a85d00;
+  --bad: #b4232b;
+  /* 原生控件自绘时用的内嵌图形（勾、箭头），暗色需单独换色，因此放在变量里。 */
+  --check-mark: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23ffffff' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M3.5 8.5l3 3 6-6'/></svg>");
+  --chevron: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%235a6a7e' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 6.5l4 4 4-4'/></svg>");
 }
 
+/* 暗色沿用同一色相，不做反转；主色抬亮到 navy-300，字色反转为深墨。 */
 .dark {
-  --bg: #182433;
-  --surface: #1f2a3a;
-  --ink: #e6e8eb;
-  --muted: #8a97a8;
-  --primary: #4f8fd6;
-  --primary-hover: #6aa2e0;
-  --soft: rgba(79, 143, 214, 0.16);
-  --line: #2a3446;
-  --line-strong: #38455a;
-  --ok: #4bc46a;
-  --warn: #f6b95a;
-  --bad: #e86a6a;
+  --bg: #0f1b2b;
+  --surface: #16273d;
+  --surface-2: #1d3455;
+  --ink: #e6ecf5;
+  --muted: #93a4ba;
+  --on-primary: #0f1b2b;
+  --primary: #7fa4d6;
+  --primary-hover: #9cb9e0;
+  --soft: #1d3455;
+  --line: #2a3e58;
+  --line-strong: #567aa3;
+  --ok: #4bc27d;
+  --warn: #e0a33f;
+  --bad: #ef7a72;
+  --check-mark: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%230f1b2b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M3.5 8.5l3 3 6-6'/></svg>");
+  --chevron: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%2393a4ba' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'><path d='M4 6.5l4 4 4-4'/></svg>");
 }
 
 @theme inline {
   --color-bg: var(--bg);
   --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
   --color-ink: var(--ink);
   --color-muted: var(--muted);
+  --color-on-primary: var(--on-primary);
   --color-primary: var(--primary);
   --color-primary-hover: var(--primary-hover);
   --color-soft: var(--soft);
   --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
   --color-ok: var(--ok);
   --color-warn: var(--warn);
   --color-bad: var(--bad);
-  --radius-card: 4px;
+  /* 圆角只保留 6px（容器/按钮）与 4px（控件/徽标）两档。 */
+  --radius-card: 6px;
+  --radius-control: 4px;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -108,20 +123,20 @@
   .field {
     width: 100%;
     padding: 6px 10px;
-    border-radius: var(--radius-card);
+    border-radius: var(--radius-control);
     background: var(--surface);
     border: 1px solid var(--line-strong);
     color: var(--ink);
     font: inherit;
-    transition: border-color 120ms ease, box-shadow 120ms ease;
+    transition: border-color 120ms ease;
   }
   .field::placeholder {
     color: var(--muted);
   }
   .field:focus {
     border-color: var(--primary);
-    box-shadow: 0 0 0 3px color-mix(in oklab, var(--primary) 18%, transparent);
-    outline: none;
+    outline: 2px solid var(--primary);
+    outline-offset: -1px;
   }
   .label {
     display: block;
@@ -129,6 +144,80 @@
     font-size: 12px;
     font-weight: 500;
     color: var(--muted);
+  }
+
+  /* 下拉框：抹掉浏览器默认外观，自己画箭头，向右留出箭头位 */
+  select.field {
+    appearance: none;
+    padding-right: 30px;
+    background-image: var(--chevron);
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    background-size: 12px;
+    cursor: pointer;
+  }
+  /* 部分平台的下拉菜单不继承页面配色，这里显式给一份 */
+  option {
+    background: var(--surface);
+    color: var(--ink);
+  }
+
+  /* 数字框：去掉各家不同的上下红按钮，保持和其它输入框一致 */
+  .field[type="number"] {
+    appearance: textfield;
+  }
+  .field[type="number"]::-webkit-outer-spin-button,
+  .field[type="number"]::-webkit-inner-spin-button {
+    appearance: none;
+    margin: 0;
+  }
+
+  /* 勾选控件：checkbox 与 radio 共用一套外观，选中后填主色 */
+  .check {
+    appearance: none;
+    flex: none;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-control);
+    background-color: var(--surface);
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 12px 12px;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .check:hover {
+    border-color: var(--primary);
+  }
+  .check:checked {
+    background-color: var(--primary);
+    border-color: var(--primary);
+    background-image: var(--check-mark);
+  }
+  .check[type="radio"] {
+    border-radius: 999px;
+  }
+  .check[type="radio"]:checked {
+    background-image: radial-gradient(circle, var(--on-primary) 0 2.5px, transparent 3px);
+    background-size: 100% 100%;
+  }
+  .check:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+  }
+  .check:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+
+  /* 选项行：勾选控件 + 文案，统一间距与点击区域 */
+  .check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
   }
 
   /* 按钮：主色实心 / 白底描边 / 危险 */
@@ -141,7 +230,7 @@
     border-radius: var(--radius-card);
     border: 1px solid var(--primary);
     background: var(--primary);
-    color: #fff;
+    color: var(--on-primary);
     font: inherit;
     font-weight: 500;
     cursor: pointer;
@@ -178,34 +267,35 @@
     font-size: 13px;
   }
 
-  /* 徽标：淡色药丸，替代圆点+文字表达状态 */
+  /* 徽标：实心小色块（4px 圆角、字号小一号），不是半透明药丸 */
   .badge {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 1px 8px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 20px;
-    background: var(--soft);
-    color: var(--primary);
+    padding: 1px 7px;
+    border-radius: var(--radius-control);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 18px;
+    letter-spacing: 0.02em;
+    background: var(--primary);
+    color: var(--on-primary);
     white-space: nowrap;
   }
   .badge-ok {
-    background: color-mix(in oklab, var(--ok) 14%, transparent);
-    color: color-mix(in oklab, var(--ok) 78%, var(--ink));
+    background: var(--ok);
+    color: var(--on-primary);
   }
   .badge-warn {
-    background: color-mix(in oklab, var(--warn) 18%, transparent);
-    color: color-mix(in oklab, var(--warn) 70%, var(--ink));
+    background: var(--warn);
+    color: var(--on-primary);
   }
   .badge-bad {
-    background: color-mix(in oklab, var(--bad) 14%, transparent);
-    color: color-mix(in oklab, var(--bad) 82%, var(--ink));
+    background: var(--bad);
+    color: var(--on-primary);
   }
   .badge-neutral {
-    background: color-mix(in oklab, var(--muted) 14%, transparent);
+    background: var(--surface-2);
     color: var(--muted);
   }
 
@@ -223,6 +313,7 @@
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--muted);
+    background: var(--surface-2);
     border-bottom: 1px solid var(--line);
   }
   .table tbody td {
@@ -237,35 +328,29 @@
     background: color-mix(in oklab, var(--ink) 3%, transparent);
   }
 
-  /* 侧边栏条目 */
-  .sidebar-item {
+  /* 顶部导航条目：扁平文字，选中态用整块实心藏青 */
+  .nav-item {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 7px 14px;
-    margin: 1px 8px;
+    gap: 6px;
+    height: 32px;
+    padding: 0 12px;
     border-radius: var(--radius-card);
     color: var(--muted);
     font-weight: 500;
-    position: relative;
+    white-space: nowrap;
     transition: background-color 120ms ease, color 120ms ease;
   }
-  .sidebar-item:hover {
-    background: color-mix(in oklab, var(--ink) 5%, transparent);
+  .nav-item:hover {
+    background: color-mix(in oklab, var(--ink) 6%, transparent);
     color: var(--ink);
   }
-  .sidebar-item.active {
-    background: var(--soft);
-    color: var(--primary);
-  }
-  .sidebar-item.active::before {
-    content: "";
-    position: absolute;
-    left: -8px;
-    top: 6px;
-    bottom: 6px;
-    width: 2px;
-    border-radius: 2px;
+  .nav-item.active {
     background: var(--primary);
+    color: var(--on-primary);
+  }
+  .nav-item.active:hover {
+    background: var(--primary-hover);
+    color: var(--on-primary);
   }
 }

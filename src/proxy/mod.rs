@@ -4,6 +4,7 @@ use crate::state::StateStore;
 use crate::tls;
 mod balancer;
 mod compress;
+mod welcome;
 
 use anyhow::{Context, Result, anyhow};
 use balancer::Balancer;
@@ -1080,10 +1081,7 @@ fn try_serve_acme_challenge(
 
 /// 内置默认页（用于未配置业务上游时的生产默认站点）。
 fn builtin_default_page(cfg: &RuntimeConfig, site: &SiteConfig) -> Response<ProxyBody> {
-    let body = format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Inlet 已运行</title>        <style>body{{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;background:#0b1020;color:#eef2ff;margin:0;padding:40px}}        .card{{max-width:860px;margin:0 auto;background:#121936;border:1px solid #263056;border-radius:14px;padding:28px}}        h1{{margin:0 0 10px;font-size:28px}}p{{line-height:1.7;color:#c7d2fe}}code{{background:#0b1020;padding:2px 6px;border-radius:6px}}        .muted{{color:#9aa7d6;font-size:14px}}ul{{line-height:1.8}}</style></head><body><div class=\"card\">        <h1>Inlet 已启动</h1><p>默认站点 <code>{}</code> 正在运行，但尚未配置业务上游。</p>        <p>下一步：编辑 <code>conf.d/00-default.toml</code>（或新增站点文件），将 <code>site.to.url</code> 指向你的服务地址，然后重载/重启 Inlet。</p>        <ul><li>HTTP: <code>{}</code></li><li>HTTPS: <code>{}</code></li><li>Admin: <code>{}</code></li></ul>        <p class=\"muted\">管理面板首次使用需先初始化管理员账号。此页面为内置默认页，可通过配置站点上游替换。</p>        </div></body></html>",
-        site.name, cfg.main.ports.http, cfg.main.ports.https, cfg.main.admin.listen
-    );
+    let body = welcome::page(cfg, site);
     let mut resp = Response::new(boxed_body(Full::new(Bytes::from(body))));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut().insert(

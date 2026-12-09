@@ -83,7 +83,7 @@
       </button>
     </div>
 
-    <div class="card overflow-hidden">
+    <div class="card overflow-x-auto">
       <table class="table">
         <thead>
           <tr>

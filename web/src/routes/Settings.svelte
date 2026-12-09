@@ -234,11 +234,11 @@
           <div class="flex flex-col gap-2 pt-6">
             <label class="flex items-center justify-between gap-4">
               <span>WebSocket 默认开启</span>
-              <input class="h-4 w-4 cursor-pointer accent-[var(--primary)]" type="checkbox" bind:checked={settings.websocket} />
+              <input class="check" type="checkbox" bind:checked={settings.websocket} />
             </label>
             <label class="flex items-center justify-between gap-4">
               <span>透传转发头</span>
-              <input class="h-4 w-4 cursor-pointer accent-[var(--primary)]" type="checkbox" bind:checked={settings.forward_headers} />
+              <input class="check" type="checkbox" bind:checked={settings.forward_headers} />
             </label>
           </div>
         </div>
@@ -268,7 +268,7 @@
     <div class="space-y-4 p-4">
       <label class="flex items-center justify-between gap-4">
         <span>启用自动签发</span>
-        <input class="h-4 w-4 cursor-pointer accent-[var(--primary)]" type="checkbox" bind:checked={enabled} />
+        <input class="check" type="checkbox" bind:checked={enabled} />
       </label>
 
       <label class="block">
