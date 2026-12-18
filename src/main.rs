@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod observability;
 mod proxy;
+mod security;
 mod state;
 mod tls;
 

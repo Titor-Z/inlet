@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { LayoutDashboard, Globe, ShieldCheck, ScrollText, Settings, Users, Sun, Moon, LogOut, Radio } from "lucide-svelte";
+  import { LayoutDashboard, Globe, ShieldCheck, ScrollText, Settings, Users, Sun, Moon, LogOut, Radio, Activity } from "lucide-svelte";
   import { session } from "./lib/session.svelte";
   import { router } from "./lib/router.svelte";
   import { theme } from "./lib/theme.svelte";
@@ -11,6 +11,7 @@
   import Audits from "./routes/Audits.svelte";
   import SettingsView from "./routes/Settings.svelte";
   import UsersView from "./routes/Users.svelte";
+  import Traffic from "./routes/Traffic.svelte";
 
   onMount(() => {
     void session.refresh();
@@ -22,6 +23,7 @@
     { href: "/sites", label: "站点", icon: Globe, adminOnly: false },
     { href: "/certs", label: "证书", icon: ShieldCheck, adminOnly: false },
     { href: "/audits", label: "审计", icon: ScrollText, adminOnly: false },
+    { href: "/traffic", label: "访问", icon: Activity, adminOnly: true },
     { href: "/users", label: "用户", icon: Users, adminOnly: true },
     { href: "/settings", label: "设置", icon: Settings, adminOnly: false },
   ];
@@ -98,6 +100,8 @@
         <Certs />
       {:else if view === "/audits"}
         <Audits />
+      {:else if view === "/traffic"}
+        <Traffic />
       {:else if view === "/users"}
         <UsersView />
       {:else if view === "/settings"}

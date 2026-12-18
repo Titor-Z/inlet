@@ -1,5 +1,8 @@
 use tracing_subscriber::EnvFilter;
 
+/// 访问洞察采集子模块（访问日志、可疑规则、面板查询）。
+pub mod traffic;
+
 /// 初始化日志输出。
 /// 参数 `level` 来自运行配置（service.log）。
 pub fn init_logging(level: &str) {

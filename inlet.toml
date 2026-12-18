@@ -37,3 +37,9 @@ websocket = true
 gzip = "auto"
 forward_headers = true
 redirect_http_to_https = false
+
+[observability]
+capture_body = false
+memory_events = 5000
+suspicious_404_window_secs = 60
+suspicious_404_threshold = 20

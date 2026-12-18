@@ -22,12 +22,15 @@ RUN cargo build --release --locked
 FROM alpine:3.22
 RUN apk add --no-cache ca-certificates tzdata \
     && adduser -D -H -h /var/lib/inlet inlet \
-    && mkdir -p /opt/inlet/conf.d /var/lib/inlet/certs /var/lib/inlet/acme \
-    && chown -R inlet:inlet /var/lib/inlet /opt/inlet
+    && mkdir -p /usr/share/inlet/defaults/conf.d /var/lib/inlet/certs /var/lib/inlet/acme \
+    && chown -R inlet:inlet /var/lib/inlet
 
 COPY --from=build /app/target/release/inlet /usr/local/bin/inlet
+COPY scripts/inlet-entrypoint.sh /usr/local/bin/inlet-entrypoint
+RUN chmod 755 /usr/local/bin/inlet-entrypoint
 
-# 默认配置内置在镜像里：不挂任何配置也能起（数据落在 /var/lib/inlet）。
+# 默认配置放在模板目录：由入口脚本在首次启动时复制到数据卷 /var/lib/inlet，
+# 随卷持久化；宿主机挂载 /opt/inlet/inlet.toml 时改用挂载配置。
 RUN printf '%s\n' \
       'version = 1' \
       '' \
@@ -68,7 +71,20 @@ RUN printf '%s\n' \
       'gzip = "auto"' \
       'forward_headers = true' \
       'redirect_http_to_https = false' \
-      > /opt/inlet/inlet.toml \
+      '' \
+      '[observability]' \
+      'capture_body = false' \
+      'memory_events = 5000' \
+      'suspicious_404_window_secs = 60' \
+      'suspicious_404_threshold = 20' \
+      'retention_days = 30' \
+      'max_file_mb = 100' \
+      '' \
+      '[security]' \
+      'ip_whitelist = []' \
+      'ip_blacklist = []' \
+      'auto_ban_secs = 0' \
+      > /usr/share/inlet/defaults/inlet.toml \
     && printf '%s\n' \
       '[[site]]' \
       'name = "default"' \
@@ -90,13 +106,14 @@ RUN printf '%s\n' \
       'websocket = true' \
       'gzip = "auto"' \
       'forward_headers = true' \
-      > /opt/inlet/conf.d/00-default.toml \
-    && chown -R inlet:inlet /opt/inlet
+      > /usr/share/inlet/defaults/conf.d/00-default.toml \
+    && chown -R inlet:inlet /usr/share/inlet/defaults
 
 USER inlet
-WORKDIR /opt/inlet
+WORKDIR /var/lib/inlet
 # 80/443 为业务端口，81 为管理面板。
 EXPOSE 80 443 81
+# 数据卷同时承载状态库、证书、ACME 账号与运行配置（inlet.toml + conf.d）。
 VOLUME ["/var/lib/inlet"]
-ENTRYPOINT ["/usr/local/bin/inlet"]
-CMD ["serve", "-c", "/opt/inlet/inlet.toml"]
+ENTRYPOINT ["/usr/local/bin/inlet-entrypoint"]
+CMD ["serve"]

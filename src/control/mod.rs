@@ -2,8 +2,8 @@ use crate::acme::{AcmeStatus, ChallengeMap, SharedAcmeStatus};
 use crate::config::{
     AcmeSettings, MatchConfig, RuntimeConfig, RuntimeSettings, SharedConfig, SiteConfig,
     SiteHttpsConfig, SiteOptionsConfig, UpstreamConfig, UpstreamEntry, apply_acme_settings,
-    apply_runtime_settings, cert_covers_domain, delete_site, normalize_upstream_url,
-    site_name_from_host, write_site,
+    apply_ip_rules, apply_runtime_settings, cert_covers_domain, delete_site,
+    normalize_upstream_url, site_name_from_host, write_site,
 };
 use crate::state::CertRecord;
 use crate::tls;
@@ -57,6 +57,10 @@ pub struct AdminState {
     pub challenges: ChallengeMap,
     /// 可热更新 TLS 证书解析器（写入新证书后立即生效）。
     pub cert_resolver: Arc<tls::ReloadableCertResolver>,
+    /// 访问洞察采集器（与代理共享）。
+    pub traffic: Arc<crate::observability::traffic::TrafficStore>,
+    /// 临时 IP 封禁管理器（与代理共享）。
+    pub bans: Arc<crate::security::IpBanStore>,
 }
 
 /// 登录限速器（进程内滑动窗口，重启清零）。
@@ -216,6 +220,8 @@ fn too_many(retry_after: u64, message: &str) -> Response {
 }
 
 /// 创建管理面板路由（仅 API + 内嵌 SPA 静态资源）。
+/// 参数是各运行态句柄的注入点，保持显式传参便于追踪依赖来源。
+#[allow(clippy::too_many_arguments)]
 pub fn router(
     cfg: SharedConfig,
     store: StateStore,
@@ -224,6 +230,8 @@ pub fn router(
     config_path: PathBuf,
     challenges: ChallengeMap,
     cert_resolver: Arc<tls::ReloadableCertResolver>,
+    traffic: Arc<crate::observability::traffic::TrafficStore>,
+    bans: Arc<crate::security::IpBanStore>,
 ) -> Router {
     let state = AdminState {
         cfg,
@@ -234,6 +242,8 @@ pub fn router(
         config_path,
         challenges,
         cert_resolver,
+        traffic,
+        bans,
     };
     let api = Router::new()
         .route("/auth/setup", post(setup_admin))
@@ -255,6 +265,21 @@ pub fn router(
             axum::routing::patch(update_user).delete(delete_user),
         )
         .route("/audits", get(api_audits))
+        .route("/traffic/stream", get(api_traffic_stream))
+        .route("/traffic/query", get(api_traffic_query))
+        .route("/traffic/stats", get(api_traffic_stats))
+        .route("/traffic/events", get(api_traffic_events))
+        .route("/traffic/storage", get(api_traffic_storage))
+        .route("/traffic/export", get(api_traffic_export))
+        .route("/traffic/clear", post(api_traffic_clear))
+        .route("/traffic/clear-archive", post(api_traffic_clear_archive))
+        .route("/security/ip", get(api_security_ip))
+        .route("/security/ip/rules", post(save_ip_rules))
+        .route("/security/ip/bans", post(create_ip_ban))
+        .route(
+            "/security/ip/bans/{ip}",
+            axum::routing::delete(remove_ip_ban),
+        )
         .route("/certs", get(api_certs).post(import_cert))
         .route("/certs/apply", post(apply_cert))
         .route("/certs/{name}", axum::routing::delete(remove_cert))
@@ -1386,11 +1411,12 @@ async fn save_settings(
     match apply_runtime_settings(&state.config_path, &settings) {
         Ok(cfg) => {
             state.cfg.replace(cfg.clone());
+            state.traffic.reconfigure(&cfg.main.observability);
             let _ = state.store.audit(
                 &session.username,
                 "settings.update",
                 &format!(
-                    "http={} https={} connect_timeout={}s upstream_timeout={}s max_body={}MB gzip={} websocket={} forward_headers={}",
+                    "http={} https={} connect_timeout={}s upstream_timeout={}s max_body={}MB gzip={} websocket={} forward_headers={} memory_events={} retention_days={} max_file_mb={}",
                     settings.http_port,
                     settings.https_port,
                     settings.connect_timeout_secs,
@@ -1398,7 +1424,10 @@ async fn save_settings(
                     settings.max_body_mb,
                     settings.gzip,
                     settings.websocket,
-                    settings.forward_headers
+                    settings.forward_headers,
+                    settings.memory_events,
+                    settings.retention_days,
+                    settings.max_file_mb
                 ),
             );
             if ports_changed {
@@ -1434,6 +1463,11 @@ fn runtime_settings_view(cfg: &RuntimeConfig, bound: &BoundAddrs) -> Value {
         "gzip": cfg.main.defaults.gzip,
         "websocket": cfg.main.defaults.websocket,
         "forward_headers": cfg.main.defaults.forward_headers,
+        "memory_events": cfg.main.observability.memory_events,
+        "suspicious_404_window_secs": cfg.main.observability.suspicious_404_window_secs,
+        "suspicious_404_threshold": cfg.main.observability.suspicious_404_threshold,
+        "retention_days": cfg.main.observability.retention_days,
+        "max_file_mb": cfg.main.observability.max_file_mb,
         "listen": { "http": bound.http, "https": bound.https, "admin": bound.admin },
     })
 }
@@ -1477,6 +1511,399 @@ async fn api_audits(
     let offset = query.offset.unwrap_or(0);
     let items: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
     ok_body(json!({ "items": items, "total": total, "limit": limit, "offset": offset }))
+}
+
+// ---------------------------------------------------------------------------
+// 访问洞察
+// ---------------------------------------------------------------------------
+
+/// 访问洞察增量流查询参数。
+#[derive(Debug, Deserialize)]
+pub struct TrafficStreamQuery {
+    /// 上次看到的序号（只返回更大的事件）。
+    pub since: Option<u64>,
+    /// 返回条数（默认 100，上限 500）。
+    pub limit: Option<usize>,
+}
+
+/// 实时访问事件流（需管理员）。
+async fn api_traffic_stream(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Query(query): Query<TrafficStreamQuery>,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let items = state
+        .traffic
+        .stream(query.since.unwrap_or(0), query.limit.unwrap_or(100));
+    ok_body(json!({ "items": items }))
+}
+
+/// 历史查询参数（与 TrafficQuery 字段一致）。
+#[derive(Debug, Deserialize)]
+pub struct TrafficQueryParams {
+    /// 归档日期（空表示当天）。
+    pub date: Option<String>,
+    /// IP 子串。
+    pub ip: Option<String>,
+    /// Host 子串。
+    pub host: Option<String>,
+    /// 路径子串。
+    pub path: Option<String>,
+    /// 状态码。
+    pub status: Option<u16>,
+    /// 站点子串。
+    pub site: Option<String>,
+    /// 规则名。
+    pub rule: Option<String>,
+    /// 条数。
+    pub limit: Option<usize>,
+    /// 偏移。
+    pub offset: Option<usize>,
+    /// 导出格式（csv/json，仅导出接口使用）。
+    pub format: Option<String>,
+}
+
+/// 历史访问查询（需管理员，返回分页信息）。
+async fn api_traffic_query(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Query(params): Query<TrafficQueryParams>,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let query = traffic_query_from(&params);
+    match state.traffic.query(&query) {
+        Ok(result) => ok_body(json!(result)),
+        Err(e) => fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("查询访问日志失败: {e}"),
+        ),
+    }
+}
+
+/// 将查询参数转为内部查询条件（limit 默认 100）。
+fn traffic_query_from(params: &TrafficQueryParams) -> crate::observability::traffic::TrafficQuery {
+    crate::observability::traffic::TrafficQuery {
+        date: params.date.clone().unwrap_or_default(),
+        ip: params.ip.clone().unwrap_or_default(),
+        host: params.host.clone().unwrap_or_default(),
+        path: params.path.clone().unwrap_or_default(),
+        status: params.status,
+        site: params.site.clone().unwrap_or_default(),
+        rule: params.rule.clone().unwrap_or_default(),
+        limit: params.limit.unwrap_or(100),
+        offset: params.offset.unwrap_or(0),
+    }
+}
+
+/// 归档存储概览（需管理员）。
+async fn api_traffic_storage(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    ok_body(json!(state.traffic.storage()))
+}
+
+/// 导出命中事件（CSV/JSON，需管理员；GET 不需 CSRF）。
+async fn api_traffic_export(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Query(params): Query<TrafficQueryParams>,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let query = traffic_query_from(&params);
+    let events = match state.traffic.query_export(&query) {
+        Ok(events) => events,
+        Err(e) => {
+            return fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("导出访问日志失败: {e}"),
+            );
+        }
+    };
+    let format = params.format.unwrap_or_else(|| "csv".to_string());
+    let date = if query.date.is_empty() {
+        "today".to_string()
+    } else {
+        query.date.clone()
+    };
+    if format == "json" {
+        let body = serde_json::to_string_pretty(&events).unwrap_or_else(|_| "[]".to_string());
+        return download_response(
+            "application/json; charset=utf-8",
+            &format!("access-{date}.json"),
+            body,
+        );
+    }
+    let mut csv =
+        String::from("at,ip,via,host,method,path,status,duration_ms,site,upstream,ua,tls,rules\n");
+    for e in &events {
+        let fields = [
+            e.at.clone(),
+            e.ip.clone(),
+            e.via.clone(),
+            e.host.clone(),
+            e.method.clone(),
+            e.path.clone(),
+            e.status.to_string(),
+            e.duration_ms.to_string(),
+            e.site.clone(),
+            e.upstream.clone(),
+            e.ua.clone(),
+            e.tls.to_string(),
+            e.rules.join("|"),
+        ];
+        let line: Vec<String> = fields.iter().map(|f| csv_field(f)).collect();
+        csv.push_str(&line.join(","));
+        csv.push('\n');
+    }
+    download_response(
+        "text/csv; charset=utf-8",
+        &format!("access-{date}.csv"),
+        csv,
+    )
+}
+
+/// 构造带下载头的文本响应。
+fn download_response(content_type: &str, filename: &str, body: String) -> Response {
+    let mut resp = body.into_response();
+    if let Ok(value) = HeaderValue::from_str(content_type) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    resp
+}
+
+/// CSV 字段转义（含逗号/引号/换行时加引号并双写引号）。
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// 访问概览统计（需管理员）。
+async fn api_traffic_stats(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    ok_body(json!(state.traffic.stats()))
+}
+
+/// 可疑事件列表（需管理员）。
+async fn api_traffic_events(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Query(params): Query<TrafficStreamQuery>,
+) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    let limit = params.limit.unwrap_or(100);
+    let items = state.traffic.suspicious_events(limit);
+    ok_body(json!({ "items": items }))
+}
+
+/// 清空内存访问缓冲（需管理员 + CSRF；不删除磁盘归档）。
+async fn api_traffic_clear(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    state.traffic.clear();
+    let _ = state
+        .store
+        .audit(&session.username, "traffic.clear", "清空访问洞察内存缓冲");
+    ok_body(json!({ "cleared": true }))
+}
+
+/// 清空归档文件（需管理员 + CSRF；删除磁盘 JSONL，不重置当天聚合）。
+async fn api_traffic_clear_archive(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let removed = state.traffic.purge_archives();
+    let _ = state.store.audit(
+        &session.username,
+        "traffic.clear_archive",
+        &format!("删除访问归档文件 {removed} 个"),
+    );
+    ok_body(json!({ "removed": removed }))
+}
+
+// ---------------------------------------------------------------------------
+// IP 访问控制（白名单/黑名单/临时封禁）
+// ---------------------------------------------------------------------------
+
+/// IP 规则保存请求。
+#[derive(Debug, Deserialize)]
+pub struct IpRulesInput {
+    /// 白名单（IP/CIDR）。
+    pub whitelist: Vec<String>,
+    /// 黑名单（IP/CIDR）。
+    pub blacklist: Vec<String>,
+    /// 命中可疑规则后的自动封禁秒数（0 关闭）。
+    #[serde(default)]
+    pub auto_ban_secs: u64,
+}
+
+/// 手动临时封禁请求。
+#[derive(Debug, Deserialize)]
+pub struct IpBanInput {
+    /// 目标 IP。
+    pub ip: String,
+    /// 封禁秒数（默认 1 小时；0 表示永久）。
+    pub secs: Option<u64>,
+    /// 封禁原因。
+    pub reason: Option<String>,
+}
+
+/// 构造 IP 访问控制视图。
+fn security_ip_view(state: &AdminState) -> Value {
+    let cfg = state.cfg.get();
+    json!({
+        "whitelist": cfg.main.security.ip_whitelist,
+        "blacklist": cfg.main.security.ip_blacklist,
+        "auto_ban_secs": cfg.main.security.auto_ban_secs,
+        "bans": state.bans.list(),
+    })
+}
+
+/// 读取 IP 访问控制现状（需管理员）。
+async fn api_security_ip(State(state): State<AdminState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = require_admin(&state, &headers) {
+        return resp;
+    }
+    ok_body(security_ip_view(&state))
+}
+
+/// 保存 IP 白名单/黑名单/自动封禁秒数（需管理员 + CSRF）。
+async fn save_ip_rules(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(input): Json<IpRulesInput>,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let whitelist: Vec<String> = input
+        .whitelist
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let blacklist: Vec<String> = input
+        .blacklist
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    match apply_ip_rules(
+        &state.config_path,
+        &whitelist,
+        &blacklist,
+        input.auto_ban_secs,
+    ) {
+        Ok(cfg) => {
+            state.cfg.replace(cfg);
+            let _ = state.store.audit(
+                &session.username,
+                "security.ip_rules",
+                &format!(
+                    "白名单 {} 条，黑名单 {} 条，自动封禁 {}s",
+                    whitelist.len(),
+                    blacklist.len(),
+                    input.auto_ban_secs
+                ),
+            );
+            ok_body(security_ip_view(&state))
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let _ = state
+                .store
+                .audit(&session.username, "security.ip_rules.invalid", &msg);
+            fail(StatusCode::BAD_REQUEST, &msg)
+        }
+    }
+}
+
+/// 新增临时封禁（需管理员 + CSRF）。
+async fn create_ip_ban(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Json(input): Json<IpBanInput>,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    let secs = input.secs.unwrap_or(3600);
+    let reason = input.reason.unwrap_or_else(|| "面板手动封禁".to_string());
+    match state.bans.ban(&input.ip, secs, &reason) {
+        Ok(record) => {
+            let _ = state.store.audit(
+                &session.username,
+                "security.ip_ban",
+                &format!("封禁 {}（{} 秒）：{}", record.ip, secs, reason),
+            );
+            ok_body(security_ip_view(&state))
+        }
+        Err(e) => fail(StatusCode::BAD_REQUEST, &format!("{e}")),
+    }
+}
+
+/// 解除临时封禁（需管理员 + CSRF）。
+async fn remove_ip_ban(
+    State(state): State<AdminState>,
+    AxumPath(ip): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    let session = match require_admin(&state, &headers) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_csrf(&state, &headers, &session) {
+        return resp;
+    }
+    match state.bans.unban(&ip) {
+        Ok(()) => {
+            let _ = state.store.audit(
+                &session.username,
+                "security.ip_unban",
+                &format!("解除封禁 {ip}"),
+            );
+            ok_body(security_ip_view(&state))
+        }
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+    }
 }
 
 /// 保存 ACME 设置（需管理员 + CSRF 头）。

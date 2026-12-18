@@ -33,6 +33,87 @@ pub struct MainConfig {
     pub lets_encrypt: LetsEncryptConfig,
     /// 默认代理行为。
     pub defaults: DefaultsConfig,
+    /// 访问洞察采集配置。
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+    /// IP 访问控制配置。
+    #[serde(default)]
+    pub security: SecurityConfig,
+}
+
+/// IP 访问控制配置（白名单优先于黑名单）。
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct SecurityConfig {
+    /// 白名单（IP 或 CIDR，命中后跳过黑名单与临时封禁）。
+    #[serde(default)]
+    pub ip_whitelist: Vec<String>,
+    /// 黑名单（IP 或 CIDR）。
+    #[serde(default)]
+    pub ip_blacklist: Vec<String>,
+    /// 命中可疑规则后的自动封禁秒数（0 表示关闭）。
+    #[serde(default)]
+    pub auto_ban_secs: u64,
+}
+
+/// 访问洞察采集配置（带默认值以兼容既有配置文件）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ObservabilityConfig {
+    /// 是否抓取请求体（此版本保留字段，不实现；面板显示未采集）。
+    #[serde(default)]
+    pub capture_body: bool,
+    /// 内存环形缓冲容量（条）。
+    #[serde(default = "default_memory_events")]
+    pub memory_events: usize,
+    /// 404 爆发统计窗口（秒）。
+    #[serde(default = "default_404_window")]
+    pub suspicious_404_window_secs: u64,
+    /// 404 爆发阈值（窗口内次数）。
+    #[serde(default = "default_404_threshold")]
+    pub suspicious_404_threshold: usize,
+    /// 归档保留天数。
+    #[serde(default = "default_retention_days")]
+    pub retention_days: u64,
+    /// 单个归档文件上限（MB，超出后轮转）。
+    #[serde(default = "default_max_file_mb")]
+    pub max_file_mb: u64,
+}
+
+/// 默认内存缓冲容量。
+fn default_memory_events() -> usize {
+    5000
+}
+
+/// 默认 404 爆发统计窗口。
+fn default_404_window() -> u64 {
+    60
+}
+
+/// 默认 404 爆发阈值。
+fn default_404_threshold() -> usize {
+    20
+}
+
+/// 默认归档保留天数。
+fn default_retention_days() -> u64 {
+    30
+}
+
+/// 默认归档单文件上限（MB）。
+fn default_max_file_mb() -> u64 {
+    100
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            capture_body: false,
+            memory_events: default_memory_events(),
+            suspicious_404_window_secs: default_404_window(),
+            suspicious_404_threshold: default_404_threshold(),
+            retention_days: default_retention_days(),
+            max_file_mb: default_max_file_mb(),
+        }
+    }
 }
 
 /// 服务配置。
@@ -156,6 +237,16 @@ pub struct RuntimeSettings {
     pub websocket: bool,
     /// 是否默认透传转发头。
     pub forward_headers: bool,
+    /// 访问洞察内存缓冲容量（条）。
+    pub memory_events: usize,
+    /// 404 爆发统计窗口（秒）。
+    pub suspicious_404_window_secs: u64,
+    /// 404 爆发阈值（窗口内次数）。
+    pub suspicious_404_threshold: usize,
+    /// 访问日志归档保留天数。
+    pub retention_days: u64,
+    /// 单个归档文件上限（MB）。
+    pub max_file_mb: u64,
 }
 
 /// 状态存储配置。
@@ -394,6 +485,36 @@ pub fn apply_acme_settings(config_path: &Path, settings: &AcmeSettings) -> Resul
     commit_main_text(config_path, &original, &updated)
 }
 
+/// 面板写入 IP 访问规则（白名单/黑名单/自动封禁秒数）。
+pub fn apply_ip_rules(
+    config_path: &Path,
+    whitelist: &[String],
+    blacklist: &[String],
+    auto_ban_secs: u64,
+) -> Result<RuntimeConfig> {
+    crate::security::validate_ip_rules(whitelist)?;
+    crate::security::validate_ip_rules(blacklist)?;
+    let original = fs::read_to_string(config_path)
+        .with_context(|| format!("读取配置文件失败: {}", config_path.display()))?;
+    let entries = [
+        ("ip_whitelist", toml_string_array(whitelist)),
+        ("ip_blacklist", toml_string_array(blacklist)),
+        ("auto_ban_secs", auto_ban_secs.to_string()),
+    ];
+    let updated = patch_section(&original, "[security]", &entries);
+    commit_main_text(config_path, &original, &updated)
+}
+
+/// 序列化字符串数组为 TOML 数组字面量。
+fn toml_string_array(values: &[String]) -> String {
+    let items: Vec<String> = values
+        .iter()
+        .map(|v| toml_string(v.trim()))
+        .filter(|v| v != "\"\"")
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
 /// 面板写入运行设置（端口 + 默认代理行为），同样原子写与回滚。
 pub fn apply_runtime_settings(
     config_path: &Path,
@@ -421,8 +542,22 @@ pub fn apply_runtime_settings(
         ("websocket", settings.websocket.to_string()),
         ("forward_headers", settings.forward_headers.to_string()),
     ];
+    let observability = [
+        ("memory_events", settings.memory_events.to_string()),
+        (
+            "suspicious_404_window_secs",
+            settings.suspicious_404_window_secs.to_string(),
+        ),
+        (
+            "suspicious_404_threshold",
+            settings.suspicious_404_threshold.to_string(),
+        ),
+        ("retention_days", settings.retention_days.to_string()),
+        ("max_file_mb", settings.max_file_mb.to_string()),
+    ];
     let updated = patch_section(&original, "[ports]", &ports);
     let updated = patch_section(&updated, "[defaults]", &defaults);
+    let updated = patch_section(&updated, "[observability]", &observability);
     commit_main_text(config_path, &original, &updated)
 }
 
@@ -462,6 +597,21 @@ fn validate_runtime_settings(settings: &RuntimeSettings, admin_port: Option<u16>
         ));
     }
     validate_gzip_mode(settings.gzip.trim()).with_context(|| "gzip 取值不合法")?;
+    if !(100..=100_000).contains(&settings.memory_events) {
+        return Err(anyhow!("内存事件条数必须在 100-100000 之间"));
+    }
+    if settings.suspicious_404_window_secs == 0 {
+        return Err(anyhow!("404 统计窗口必须大于 0 秒"));
+    }
+    if settings.suspicious_404_threshold == 0 {
+        return Err(anyhow!("404 阈值必须大于 0"));
+    }
+    if !(1..=3650).contains(&settings.retention_days) {
+        return Err(anyhow!("归档保留天数必须在 1-3650 之间"));
+    }
+    if !(1..=10240).contains(&settings.max_file_mb) {
+        return Err(anyhow!("单个归档文件上限必须在 1-10240 MB 之间"));
+    }
     Ok(())
 }
 
@@ -796,7 +946,13 @@ fn validate_main(main: &MainConfig) -> Result<()> {
     // gzip 默认值检查。
     validate_gzip_mode(&main.defaults.gzip).with_context(|| "defaults.gzip 不合法")?;
     // lets_encrypt 校验。
-    validate_acme(&main.lets_encrypt)
+    validate_acme(&main.lets_encrypt)?;
+    // IP 规则校验。
+    crate::security::validate_ip_rules(&main.security.ip_whitelist)
+        .with_context(|| "security.ip_whitelist 不合法")?;
+    crate::security::validate_ip_rules(&main.security.ip_blacklist)
+        .with_context(|| "security.ip_blacklist 不合法")?;
+    Ok(())
 }
 
 /// 校验 ACME 配置（启用时必须提供合法邮箱，避免静默不生效）。
@@ -1189,6 +1345,11 @@ mod tests {
             gzip: "auto".into(),
             websocket: true,
             forward_headers: true,
+            memory_events: 5000,
+            suspicious_404_window_secs: 60,
+            suspicious_404_threshold: 20,
+            retention_days: 30,
+            max_file_mb: 100,
         };
         assert!(validate_runtime_settings(&base, Some(81)).is_ok());
         let same = RuntimeSettings {

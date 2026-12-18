@@ -49,6 +49,10 @@ struct ProxyState {
     acme_challenges: Arc<std::sync::RwLock<std::collections::HashMap<String, String>>>,
     /// 上游负载均衡与被动健康检查。
     balancer: Arc<Balancer>,
+    /// 访问洞察采集器。
+    traffic: Arc<crate::observability::traffic::TrafficStore>,
+    /// 临时 IP 封禁管理器。
+    bans: Arc<crate::security::IpBanStore>,
 }
 
 /// 启动代理服务与管理面板。
@@ -83,11 +87,21 @@ pub async fn run(
     let https_addr = bound_text(&https_listener);
     info!("HTTPS 监听: {https_addr}");
 
+    // 访问洞察采集器（代理与管理面板共用同一实例）。
+    let traffic = Arc::new(crate::observability::traffic::TrafficStore::new(
+        &snapshot.main.observability,
+        &snapshot.main.service.data_dir,
+        store.clone(),
+    )?);
+
+    let bans = Arc::new(crate::security::IpBanStore::new(store.clone()));
     let state = ProxyState {
         cfg: cfg.clone(),
         client,
         acme_challenges: acme_challenges.clone(),
         balancer: Arc::new(Balancer::default()),
+        traffic: traffic.clone(),
+        bans: bans.clone(),
     };
 
     // 面板"立即续期"请求通道（ACME 循环消费）。
@@ -121,6 +135,8 @@ pub async fn run(
             config_path,
             acme_challenges.clone(),
             runtime.cert_resolver.clone(),
+            traffic.clone(),
+            bans.clone(),
         );
         tokio::spawn(async move {
             let service = app.into_make_service_with_connect_info::<SocketAddr>();
@@ -228,6 +244,111 @@ async fn serve_tls_conn(
     Ok(())
 }
 
+/// 请求元信息（消费 body 前提取，供访问日志使用）。
+struct RequestMeta {
+    /// 请求 Host。
+    host: String,
+    /// HTTP 方法。
+    method: String,
+    /// 请求路径与查询。
+    path: String,
+    /// X-Forwarded-For 附注。
+    via: String,
+    /// User-Agent。
+    ua: String,
+}
+
+/// 提取请求元信息（统一清洗，避免日志注入）。
+fn request_meta(req: &Request<Incoming>) -> RequestMeta {
+    use crate::observability::traffic::sanitize;
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let via = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let ua = req
+        .headers()
+        .get(hyper::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    RequestMeta {
+        host: sanitize(host, 256),
+        method: req.method().to_string(),
+        path: sanitize(
+            req.uri()
+                .path_and_query()
+                .map(|p| p.as_str())
+                .unwrap_or("/"),
+            512,
+        ),
+        via: sanitize(via, 256),
+        ua: sanitize(ua, 256),
+    }
+}
+
+/// 访问事件的结果上下文（状态、站点、上游、附加规则）。
+struct AccessOutcome {
+    /// 响应状态码。
+    status: StatusCode,
+    /// 命中的站点名。
+    site: String,
+    /// 上游地址。
+    upstream: String,
+    /// 除路径规则外的附加标记（如 ip_blocked）。
+    rules: Vec<String>,
+}
+
+/// 记录访问事件（所有返回路径统一调用）。
+fn record_access(
+    state: &ProxyState,
+    meta: &RequestMeta,
+    started: std::time::Instant,
+    peer: SocketAddr,
+    outcome: AccessOutcome,
+    is_tls: bool,
+) {
+    use crate::observability::traffic::AccessEvent;
+    let event = AccessEvent {
+        seq: 0,
+        at: time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+        ip: peer.ip().to_string(),
+        via: meta.via.clone(),
+        host: meta.host.clone(),
+        method: meta.method.clone(),
+        path: meta.path.clone(),
+        status: outcome.status.as_u16(),
+        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        site: outcome.site,
+        upstream: outcome.upstream,
+        ua: meta.ua.clone(),
+        tls: is_tls,
+        rules: outcome.rules,
+    };
+    let triggered = state.traffic.record(event);
+    // 命中可疑规则时按配置自动临时封禁（白名单优先，不因封禁标记重复计数）。
+    let cfg = state.cfg.get();
+    let auto_ban = cfg.main.security.auto_ban_secs;
+    let ip = peer.ip();
+    let suspicious_hit = triggered.iter().any(|r| r != "ip_blocked");
+    if auto_ban > 0
+        && suspicious_hit
+        && !crate::security::matches_any(&cfg.main.security.ip_whitelist, ip)
+    {
+        let _ = state.bans.ban(
+            &ip.to_string(),
+            auto_ban,
+            &format!("自动封禁：命中 {}", triggered.join(",")),
+        );
+    }
+}
+
 /// 处理单个 HTTP 请求。
 async fn handle_request(
     req: Request<Incoming>,
@@ -235,16 +356,75 @@ async fn handle_request(
     state: ProxyState,
     is_tls: bool,
 ) -> Response<ProxyBody> {
-    // ACME HTTP-01 challenge 响应（优先于跳转/路由）。
-    if let Some(resp) = try_serve_acme_challenge(&req, &state) {
+    let started = std::time::Instant::now();
+    let meta = request_meta(&req);
+
+    // IP 访问控制：白名单优先，其次黑名单与临时封禁。
+    let cfg = state.cfg.get();
+    let ip = peer.ip();
+    let whitelisted = crate::security::matches_any(&cfg.main.security.ip_whitelist, ip);
+    let blocked = !whitelisted
+        && (crate::security::matches_any(&cfg.main.security.ip_blacklist, ip)
+            || state.bans.is_banned(&ip.to_string()));
+    if blocked {
+        let resp = text_response(StatusCode::FORBIDDEN, "Forbidden");
+        record_access(
+            &state,
+            &meta,
+            started,
+            peer,
+            AccessOutcome {
+                status: StatusCode::FORBIDDEN,
+                site: "-".to_string(),
+                upstream: "-".to_string(),
+                rules: vec!["ip_blocked".to_string()],
+            },
+            is_tls,
+        );
         return resp;
+    }
+
+    // 核心路由处理（内部不记录日志，统一在末尾记录）。
+    let (resp, site, upstream) = dispatch_request(req, peer, &state, is_tls).await;
+    let status = resp.status();
+    record_access(
+        &state,
+        &meta,
+        started,
+        peer,
+        AccessOutcome {
+            status,
+            site,
+            upstream,
+            rules: Vec::new(),
+        },
+        is_tls,
+    );
+    resp
+}
+
+/// 请求分发：返回响应、命中的站点名与上游地址。
+async fn dispatch_request(
+    req: Request<Incoming>,
+    peer: SocketAddr,
+    state: &ProxyState,
+    is_tls: bool,
+) -> (Response<ProxyBody>, String, String) {
+    // ACME HTTP-01 challenge 响应（优先于跳转/路由）。
+    if let Some(resp) = try_serve_acme_challenge(&req, state) {
+        return (resp, "-".to_string(), "-".to_string());
     }
 
     // 选择匹配站点（读当前配置快照，支持面板热更新）。
     let cfg = state.cfg.get();
     let Some(site) = select_site(&cfg, &req) else {
-        return text_response(StatusCode::NOT_FOUND, "No matching site");
+        return (
+            text_response(StatusCode::NOT_FOUND, "No matching site"),
+            "-".to_string(),
+            "-".to_string(),
+        );
     };
+    let site_name = site.name.clone();
 
     // HTTP -> HTTPS 跳转（当站点要求时）。
     if site.https.redirect_http && !is_tls {
@@ -255,31 +435,45 @@ async fn handle_request(
                 hyper::header::LOCATION,
                 HeaderValue::from_str(&location).unwrap_or_else(|_| HeaderValue::from_static("/")),
             );
-            return resp;
+            return (resp, site_name, "-".to_string());
         }
     }
 
     // WebSocket/升级请求走隧道转发。
     if is_upgrade_request(&req) && site_option_websocket(&site, &cfg) {
-        // 升级隧道同样走选路，失败时标记健康状态。
         let Some(target) = state.balancer.pick(&site.name, &site.to.targets()) else {
-            return text_response(StatusCode::BAD_GATEWAY, "No upstream");
+            return (
+                text_response(StatusCode::BAD_GATEWAY, "No upstream"),
+                site_name,
+                "-".to_string(),
+            );
         };
-        let resp = handle_upgrade(req, &target.url, &site, peer).await;
+        let upstream = target.url.clone();
+        let resp = handle_upgrade(req, &upstream, &site, peer).await;
         if resp.status().is_server_error() {
-            state.balancer.mark_failure(&target.url);
+            state.balancer.mark_failure(&upstream);
         } else {
-            state.balancer.mark_success(&target.url);
+            state.balancer.mark_success(&upstream);
         }
-        return resp;
+        return (resp, site_name, upstream);
     }
 
     // 普通 HTTP 请求转发。
-    match proxy_http(req, &site, peer, &state, is_tls).await {
-        Ok(resp) => resp,
+    let targets = site.to.targets();
+    let upstream = state
+        .balancer
+        .pick(&site.name, &targets)
+        .map(|t| t.url.clone())
+        .unwrap_or_else(|| "-".to_string());
+    match proxy_http(req, &site, peer, state, is_tls).await {
+        Ok(resp) => (resp, site_name, upstream),
         Err(e) => {
             error!("上游转发失败 site={} err={e:#}", site.name);
-            text_response(StatusCode::BAD_GATEWAY, "Bad Gateway")
+            (
+                text_response(StatusCode::BAD_GATEWAY, "Bad Gateway"),
+                site_name,
+                upstream,
+            )
         }
     }
 }
@@ -1106,8 +1300,9 @@ fn text_response(status: StatusCode, msg: &str) -> Response<ProxyBody> {
 mod tests {
     use super::*;
     use crate::config::{
-        AdminConfig, DefaultsConfig, LetsEncryptConfig, MainConfig, MatchConfig, PortsConfig,
-        ServiceConfig, SiteHttpsConfig, SiteOptionsConfig, StateConfig, UpstreamConfig,
+        AdminConfig, DefaultsConfig, LetsEncryptConfig, MainConfig, MatchConfig,
+        ObservabilityConfig, PortsConfig, ServiceConfig, SiteHttpsConfig, SiteOptionsConfig,
+        StateConfig, UpstreamConfig,
     };
     use crate::state::CertRecord;
 
@@ -1153,6 +1348,8 @@ mod tests {
                 forward_headers: true,
                 redirect_http_to_https: false,
             },
+            observability: ObservabilityConfig::default(),
+            security: crate::config::SecurityConfig::default(),
         };
         let site = SiteConfig {
             name: "demo".to_string(),

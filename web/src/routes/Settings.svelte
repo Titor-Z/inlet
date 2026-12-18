@@ -138,6 +138,11 @@
         gzip: settings.gzip,
         websocket: settings.websocket,
         forward_headers: settings.forward_headers,
+        memory_events: settings.memory_events,
+        suspicious_404_window_secs: settings.suspicious_404_window_secs,
+        suspicious_404_threshold: settings.suspicious_404_threshold,
+        retention_days: settings.retention_days,
+        max_file_mb: settings.max_file_mb,
       });
       settings = data.settings;
       restartRequired = data.restart_required;
@@ -239,6 +244,33 @@
             <label class="flex items-center justify-between gap-4">
               <span>透传转发头</span>
               <input class="check" type="checkbox" bind:checked={settings.forward_headers} />
+            </label>
+          </div>
+        </div>
+        <div class="border-t border-[var(--line)] pt-4">
+          <div class="mb-3 text-xs font-medium">访问洞察</div>
+          <div class="grid gap-4 sm:grid-cols-3">
+            <label class="block">
+              <span class="label">内存事件条数</span>
+              <input class="field" type="number" min="100" max="100000" bind:value={settings.memory_events} />
+            </label>
+            <label class="block">
+              <span class="label">404 统计窗口（秒）</span>
+              <input class="field" type="number" min="1" bind:value={settings.suspicious_404_window_secs} />
+            </label>
+            <label class="block">
+              <span class="label">404 爆发阈值</span>
+              <input class="field" type="number" min="1" bind:value={settings.suspicious_404_threshold} />
+            </label>
+          </div>
+          <div class="mt-4 grid gap-4 sm:grid-cols-2">
+            <label class="block">
+              <span class="label">归档保留天数</span>
+              <input class="field" type="number" min="1" max="3650" bind:value={settings.retention_days} />
+            </label>
+            <label class="block">
+              <span class="label">单个归档文件上限（MB）</span>
+              <input class="field" type="number" min="1" max="10240" bind:value={settings.max_file_mb} />
             </label>
           </div>
         </div>

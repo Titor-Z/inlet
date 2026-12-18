@@ -78,6 +78,11 @@ export interface RuntimeSettings {
   gzip: string;
   websocket: boolean;
   forward_headers: boolean;
+  memory_events: number;
+  suspicious_404_window_secs: number;
+  suspicious_404_threshold: number;
+  retention_days: number;
+  max_file_mb: number;
   listen: { http: string; https: string; admin: string };
 }
 
@@ -197,4 +202,86 @@ export interface AuditRecord {
   actor: string;
   action: string;
   detail: string;
+}
+
+/** 单条访问事件（代理转发的事实记录）。 */
+export interface AccessEvent {
+  seq: number;
+  at: string;
+  ip: string;
+  via: string;
+  host: string;
+  method: string;
+  path: string;
+  status: number;
+  duration_ms: number;
+  site: string;
+  upstream: string;
+  ua: string;
+  tls: boolean;
+  rules: string[];
+}
+
+/** 单条可疑事件（规则命中的客观事实）。 */
+export interface SuspiciousEvent {
+  seq: number;
+  at: string;
+  ip: string;
+  host: string;
+  path: string;
+  rule: string;
+  detail: string;
+}
+
+/** 计数条目（Top 列表/状态分布）。 */
+export interface CountEntry {
+  name: string;
+  count: number;
+}
+
+/** 访问时间桶（按分钟）。 */
+export interface TimeBucket {
+  minute: string;
+  count: number;
+  errors: number;
+  avg_ms: number;
+}
+
+/** 访问洞察概览统计。 */
+export interface TrafficStats {
+  total: number;
+  memory: number;
+  suspicious: number;
+  unique_ips: number;
+  not_found: number;
+  errors_4xx: number;
+  errors_5xx: number;
+  avg_duration_ms: number;
+  top_ips: CountEntry[];
+  top_paths: CountEntry[];
+  statuses: CountEntry[];
+  sites: CountEntry[];
+  upstreams: CountEntry[];
+  latency: CountEntry[];
+  buckets: TimeBucket[];
+  capture_body: boolean;
+}
+
+/** 归档存储概览。 */
+export interface TrafficStorage {
+  dates: string[];
+  files: number;
+  bytes: number;
+  retention_days: number;
+  max_file_mb: number;
+  memory_capacity: number;
+}
+
+/** 历史查询结果。 */
+export interface TrafficQueryResult {
+  items: AccessEvent[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
 }

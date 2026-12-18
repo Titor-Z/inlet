@@ -70,6 +70,19 @@ pub struct AuditRecord {
     pub detail: String,
 }
 
+/// 临时 IP 封禁记录（.nodb 运行态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpBanRecord {
+    /// 被封禁的 IP（唯一）。
+    pub ip: String,
+    /// 封禁原因。
+    pub reason: String,
+    /// 创建时间（RFC3339）。
+    pub created_at: String,
+    /// 过期时间（RFC3339；空字符串表示永久）。
+    pub expires_at: String,
+}
+
 /// 证书记录（.nodb 真源）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CertRecord {
@@ -424,6 +437,46 @@ impl StateStore {
             .map_err(|e| anyhow!("构建证书查询失败: {e}"))?;
         db.delete("certs", &filter)
             .map_err(|e| anyhow!("删除证书记录失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 保存 IP 封禁记录（同名 IP 覆盖）。
+    pub fn upsert_ip_ban(&self, ban: &IpBanRecord) -> Result<()> {
+        let db = self.db.lock().map_err(|_| anyhow!("状态库锁 poisoned"))?;
+        let filter = nodblite::query::Filter::from_value(&serde_json::json!({"ip": ban.ip}))
+            .map_err(|e| anyhow!("构建封禁查询失败: {e}"))?;
+        let _ = db
+            .delete("ip_bans", &filter)
+            .map_err(|e| anyhow!("清理旧封禁记录失败: {e}"))?;
+        let mut doc = Document::from_value(serde_json::to_value(ban)?)?;
+        db.insert("ip_bans", &mut doc)
+            .map_err(|e| anyhow!("写入封禁记录失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 列出全部 IP 封禁记录。
+    pub fn list_ip_bans(&self) -> Result<Vec<IpBanRecord>> {
+        let db = self.db.lock().map_err(|_| anyhow!("状态库锁 poisoned"))?;
+        let docs = db
+            .find("ip_bans", &nodblite::query::Filter::match_all())
+            .map_err(|e| anyhow!("读取封禁记录失败: {e}"))?;
+        let mut out = Vec::new();
+        for doc in docs {
+            out.push(serde_json::from_value::<IpBanRecord>(
+                serde_json::Value::Object(doc),
+            )?);
+        }
+        out.sort_by(|a, b| a.ip.cmp(&b.ip));
+        Ok(out)
+    }
+
+    /// 删除 IP 封禁记录。
+    pub fn delete_ip_ban(&self, ip: &str) -> Result<()> {
+        let db = self.db.lock().map_err(|_| anyhow!("状态库锁 poisoned"))?;
+        let filter = nodblite::query::Filter::from_value(&serde_json::json!({"ip": ip}))
+            .map_err(|e| anyhow!("构建封禁查询失败: {e}"))?;
+        db.delete("ip_bans", &filter)
+            .map_err(|e| anyhow!("删除封禁记录失败: {e}"))?;
         Ok(())
     }
 

@@ -16,10 +16,12 @@ services:
       # 面板对外暴露，便于公网初始化和日常管理。
       - "81:81"
     volumes:
-      # 状态库 / 证书 / ACME 账号（命名卷，由容器初始化为 inlet 所有）。
+      # 数据卷承载状态库 / 证书 / ACME 账号，以及运行配置 inlet.toml 与 conf.d 站点片段；
+      # 删除并重建容器时只要保留这个卷，站点和设置就不会丢。
+      # 注意：docker compose down -v 会删除该卷；卷名带 compose 项目名前缀，换目录/项目名启动会挂到新卷。
       - inlet-data:/var/lib/inlet
-      # 主配置 + 站点目录（bind 挂载，自备配置，改完重启容器生效）。
-      - ./config:/opt/inlet
+      # 可选：需要直接在宿主机编辑配置文件时取消注释，并确保 ./config 内自带 inlet.toml。
+      # - ./config:/opt/inlet
     environment:
       - TZ=Asia/Shanghai
 
